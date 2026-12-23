@@ -39,6 +39,16 @@ function toEnglishDigits(input) {
     .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
 }
 
+function parseCleanNumber(val) {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
+  }
+  const digits = toEnglishDigits(val).replace(/\D/g, "");
+  if (!digits) return 0;
+  const n = Number(digits);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
 function normalizeCardNumber(input) {
   const digits = toEnglishDigits(input).replace(/\D/g, "");
   return digits.slice(0, 16);
@@ -525,8 +535,8 @@ async function handleApi(request, env, url) {
         return jsonResponse({ error: "پرداخت‌کننده نامعتبر است." }, 400);
       }
 
-      const amount = Math.round(Number(toEnglishDigits(body?.amount || 0).replace(/,/g, "")));
-      if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000_000) {
+      const amount = parseCleanNumber(body?.amount);
+      if (amount <= 0 || amount > 10_000_000_000) {
         return jsonResponse({ error: "مبلغ باید عددی معتبر و بیشتر از صفر باشد." }, 400);
       }
 
@@ -576,9 +586,7 @@ async function handleApi(request, env, url) {
 
       const fromId = String(body?.fromId || "");
       const toId = String(body?.toId || "");
-      const expectedAmount = Math.round(
-        Number(toEnglishDigits(body?.expectedAmount || 0).replace(/,/g, ""))
-      );
+      const expectedAmount = parseCleanNumber(body?.expectedAmount);
       const trackingCode = String(body?.trackingCode || generateTrackingCode()).slice(0, 20);
 
       const fromMember = state.members.find((m) => m.id === fromId);
@@ -586,7 +594,7 @@ async function handleApi(request, env, url) {
       if (!fromMember || !toMember || fromId === toId) {
         return jsonResponse({ verified: false, error: "اطلاعات بدهکار یا طلبکار نامعتبر است." }, 400);
       }
-      if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+      if (expectedAmount <= 0) {
         return jsonResponse({ verified: false, error: "مبلغ تسویه نامعتبر است." }, 400);
       }
 
@@ -742,7 +750,7 @@ async function handleApi(request, env, url) {
 
       const fromId = String(body?.fromId || "");
       const toId = String(body?.toId || "");
-      const amount = Math.round(Number(toEnglishDigits(body?.amount || 0).replace(/,/g, "")));
+      const amount = parseCleanNumber(body?.amount);
       const trackingCode = String(body?.trackingCode || generateTrackingCode()).slice(0, 20);
       const note = String(body?.note || "تأیید دستی گیرنده").trim().slice(0, 100);
       const receiptThumb =
@@ -759,7 +767,7 @@ async function handleApi(request, env, url) {
       ) {
         return jsonResponse({ error: "اعضای تسویه نامعتبر هستند." }, 400);
       }
-      if (!Number.isFinite(amount) || amount <= 0) {
+      if (amount <= 0) {
         return jsonResponse({ error: "مبلغ تسویه نامعتبر است." }, 400);
       }
 
@@ -1492,7 +1500,7 @@ function renderHtml() {
       font-size: 22px;
       font-weight: 900;
       text-align: left;
-      padding-left: 64px;
+      padding-left: 72px;
       padding-right: 16px;
       height: 56px;
     }
@@ -1503,9 +1511,59 @@ function renderHtml() {
       top: 50%;
       transform: translateY(-50%);
       font-size: 13px;
-      font-weight: 700;
-      color: var(--text-muted);
+      font-weight: 800;
+      color: var(--emerald);
       pointer-events: none;
+    }
+
+    .unit-toggle {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 10px;
+      background: rgba(9, 13, 22, 0.85);
+      border: 1px solid var(--border-strong);
+      gap: 2px;
+    }
+
+    .unit-toggle-btn {
+      padding: 4px 10px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      font-weight: 800;
+      color: var(--text-muted);
+      transition: background-color 0.18s ease, color 0.18s ease;
+    }
+
+    .unit-toggle-btn.active {
+      background: rgba(16, 185, 129, 0.22);
+      color: #a7f3d0;
+    }
+
+    .conversion-badge {
+      margin-top: 8px;
+      padding: 9px 12px;
+      border-radius: 12px;
+      background: rgba(6, 182, 212, 0.08);
+      border: 1px solid rgba(6, 182, 212, 0.24);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12px;
+      color: #cffafe;
+    }
+
+    .conversion-badge-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .conversion-words {
+      font-size: 11.5px;
+      color: #a7f3d0;
+      font-weight: 700;
     }
 
     .chip-row {
@@ -1541,15 +1599,30 @@ function renderHtml() {
     }
 
     .share-preview {
-      padding: 10px 14px;
+      padding: 12px 14px;
       border-radius: 12px;
       background: rgba(16, 185, 129, 0.08);
-      border: 1px solid rgba(16, 185, 129, 0.2);
+      border: 1px solid rgba(16, 185, 129, 0.22);
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
       font-size: 13px;
       color: #a7f3d0;
+    }
+
+    .share-preview-values {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 2px;
+      text-align: left;
+    }
+
+    .share-preview-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
     }
 
     /* History List */
@@ -2148,7 +2221,7 @@ function renderHtml() {
 
     <!-- Tab 2: Add Expense -->
     <section class="tab-panel" id="panel-add" role="tabpanel">
-      <form class="form-card" id="expenseForm">
+      <form class="form-card" id="expenseForm" novalidate>
         <div>
           <div class="field-label">
             <span>کی حساب کرده؟ (پرداخت‌کننده)</span>
@@ -2158,7 +2231,11 @@ function renderHtml() {
 
         <div>
           <div class="field-label">
-            <span>مبلغ کل (تومان)</span>
+            <span id="amountFieldLabel">مبلغ کل (تومان)</span>
+            <div class="unit-toggle" role="group" aria-label="واحد مبلغ">
+              <button type="button" class="unit-toggle-btn active" data-unit="toman" aria-pressed="true">تومان</button>
+              <button type="button" class="unit-toggle-btn" data-unit="rial" aria-pressed="false">ریال</button>
+            </div>
           </div>
           <div class="amount-input-wrap">
             <input
@@ -2167,10 +2244,15 @@ function renderHtml() {
               autocomplete="off"
               id="expenseAmountInput"
               class="input-box amount-input num ltr"
-              placeholder="مثلاً 250,000"
-              required
+              placeholder="مثلاً ۲۵۰,۰۰۰"
             />
-            <span class="amount-suffix">تومان</span>
+            <span class="amount-suffix" id="amountUnitSuffix">تومان</span>
+          </div>
+          <div class="conversion-badge" id="amountConversionBadge" aria-live="polite">
+            <div class="conversion-badge-row">
+              <span id="amountConversionText">معادل: ۰ تومان  |  ۰ ریال</span>
+            </div>
+            <div class="conversion-words" id="amountWordsText">مبلغ را به تومان یا ریال وارد کنید</div>
           </div>
           <div class="chip-row" style="margin-top:8px" id="quickAmountChips">
             <button type="button" class="chip" data-add="50000">+۵۰ هزار</button>
@@ -2203,8 +2285,14 @@ function renderHtml() {
         </div>
 
         <div class="share-preview" id="sharePreviewBox">
-          <span>سهم هر نفر:</span>
-          <strong class="num" id="sharePreviewValue">۰ تومان</strong>
+          <div>
+            <div style="font-weight:800">سهم هر نفر:</div>
+            <div class="share-preview-sub" id="sharePreviewCount">۰ نفر انتخاب شده</div>
+          </div>
+          <div class="share-preview-values">
+            <strong class="num" id="sharePreviewValue">۰ تومان</strong>
+            <span class="share-preview-sub num" id="sharePreviewRial">۰ ریال</span>
+          </div>
         </div>
 
         <button type="submit" class="btn-primary" id="submitExpenseBtn" style="width:100%">
@@ -2362,6 +2450,7 @@ function renderHtml() {
       let selectedSplitIds = new Set();
       let pendingAvatarBase64 = "";
       let currentTotalDisplayed = 0;
+      let amountUnit = "toman"; // "toman" | "rial" (internal storage is always Toman)
 
       // Settlement modal state
       let activeSettlement = null;
@@ -2389,18 +2478,90 @@ function renderHtml() {
           .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
       }
 
-      function formatToman(num) {
-        const n = Math.round(Number(num) || 0);
+      function toPersianDigits(str) {
+        return String(str ?? "").replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+      }
+
+      function safeInt(val) {
+        const n = typeof val === "number" ? val : Number(val);
+        return Number.isFinite(n) ? Math.round(n) : 0;
+      }
+
+      function parseCleanNumber(val) {
+        if (typeof val === "number") {
+          return Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
+        }
+        const ascii = toEnglishDigits(val);
+        const digitsOnly = ascii.replace(/\\D/g, "");
+        if (!digitsOnly) return 0;
+        const n = Number(digitsOnly);
+        return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+      }
+
+      function formatAsciiWithCommas(num) {
+        const n = Math.max(0, safeInt(num));
         return n.toLocaleString("en-US");
       }
 
+      function formatNum(num) {
+        const n = safeInt(num);
+        return toPersianDigits(Math.abs(n).toLocaleString("en-US"));
+      }
+
+      function formatToman(num) {
+        return formatNum(num) + " تومان";
+      }
+
+      function formatRial(num) {
+        return formatNum(num) + " ریال";
+      }
+
+      function numberToPersianWords(num) {
+        let n = Math.max(0, safeInt(num));
+        if (n === 0) return "صفر";
+        const ones = ["", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه"];
+        const teens = ["ده", "یازده", "دوازده", "سیزده", "چهارده", "پانزده", "شانزده", "هفده", "هجده", "نوزده"];
+        const tens = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"];
+        const hundreds = ["", "صد", "دویست", "سیصد", "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد", "نهصد"];
+        const scales = ["", "هزار", "میلیون", "میلیارد", "تریلیون"];
+
+        function chunkToWords(c) {
+          const parts = [];
+          const h = Math.floor(c / 100);
+          const rem = c % 100;
+          if (h > 0) parts.push(hundreds[h]);
+          if (rem >= 10 && rem < 20) {
+            parts.push(teens[rem - 10]);
+          } else {
+            const t = Math.floor(rem / 10);
+            const o = rem % 10;
+            if (t > 0) parts.push(tens[t]);
+            if (o > 0) parts.push(ones[o]);
+          }
+          return parts.join(" و ");
+        }
+
+        const groups = [];
+        let scaleIdx = 0;
+        while (n > 0 && scaleIdx < scales.length) {
+          const chunk = n % 1000;
+          if (chunk > 0) {
+            const w = chunkToWords(chunk);
+            groups.unshift(scales[scaleIdx] ? w + " " + scales[scaleIdx] : w);
+          }
+          n = Math.floor(n / 1000);
+          scaleIdx++;
+        }
+        return groups.join(" و ");
+      }
+
       function formatCard(digits) {
-        const clean = toEnglishDigits(digits).replace(/\D/g, "").slice(0, 16);
-        return clean.replace(/(\d{4})(?=\d)/g, "$1-");
+        const clean = toEnglishDigits(digits).replace(/\\D/g, "").slice(0, 16);
+        return clean.replace(/(\\d{4})(?=\\d)/g, "$1-");
       }
 
       function detectBankName(digits) {
-        const clean = toEnglishDigits(digits).replace(/\D/g, "");
+        const clean = toEnglishDigits(digits).replace(/\\D/g, "");
         if (clean.length < 6) return "";
         if (clean.startsWith("62198619")) return "بلوبانک";
         return IRAN_BANKS[clean.slice(0, 6)] || "";
@@ -2456,16 +2617,18 @@ function renderHtml() {
       }
 
       function animateCounter(el, fromVal, toVal, duration = 450) {
-        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || fromVal === toVal) {
-          el.textContent = formatToman(toVal);
+        const safeFrom = safeInt(fromVal);
+        const safeTo = safeInt(toVal);
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || safeFrom === safeTo) {
+          el.textContent = formatNum(safeTo);
           return;
         }
         const start = performance.now();
         function frame(now) {
           const t = Math.min(1, (now - start) / duration);
           const eased = 1 - Math.pow(1 - t, 3);
-          const current = Math.round(fromVal + (toVal - fromVal) * eased);
-          el.textContent = formatToman(current);
+          const current = safeInt(safeFrom + (safeTo - safeFrom) * eased);
+          el.textContent = formatNum(current);
           if (t < 1) requestAnimationFrame(frame);
         }
         requestAnimationFrame(frame);
@@ -2758,11 +2921,11 @@ function renderHtml() {
       }
 
       function renderMembers() {
-        $("membersCountBadge").textContent = String(appState.members.length);
+        $("membersCountBadge").textContent = toPersianDigits(appState.members.length);
         const grid = $("membersGrid");
         grid.innerHTML = appState.members
           .map((m) => {
-            const bal = appState.balances[m.id] || 0;
+            const bal = safeInt(appState.balances[m.id]);
             let pillClass = "settled";
             let statusText = "تسویه";
             let amountText = "۰ تومان";
@@ -2807,7 +2970,7 @@ function renderHtml() {
       function renderDebts() {
         const list = $("debtsList");
         const debts = appState.debts || [];
-        $("debtsCountBadge").textContent = String(debts.length);
+        $("debtsCountBadge").textContent = toPersianDigits(debts.length);
 
         if (debts.length === 0) {
           list.innerHTML =
@@ -2824,6 +2987,7 @@ function renderHtml() {
             const fromM = getMember(d.fromId);
             const toM = getMember(d.toId);
             if (!fromM || !toM) return "";
+            const amt = safeInt(d.amount);
             return (
               '<div class="debt-card">' +
                 '<div class="debt-flow">' +
@@ -2834,7 +2998,10 @@ function renderHtml() {
                     renderAvatarHtml(toM, "sm") +
                     '<span class="debt-name">' + escapeHtml(toM.name) + "</span>" +
                   "</div>" +
-                  '<div class="debt-amount num">' + formatToman(d.amount) + ' <span style="font-size:11px;font-weight:600">تومان</span></div>' +
+                  '<div style="text-align:left;white-space:nowrap">' +
+                    '<div class="debt-amount num">' + formatNum(amt) + ' <span style="font-size:11px;font-weight:700">تومان</span></div>' +
+                    '<div style="font-size:10.5px;color:var(--text-muted)" class="num">' + formatRial(amt * 10) + "</div>" +
+                  "</div>" +
                 "</div>" +
                 '<button type="button" class="btn-c2c" data-debt-idx="' + idx + '">' +
                   "<span>💳</span>" +
@@ -2903,15 +3070,46 @@ function renderHtml() {
         updateSharePreview();
       }
 
+      function getEnteredAmountToman() {
+        const rawInput = parseCleanNumber($("expenseAmountInput").value);
+        if (rawInput <= 0) return 0;
+        return amountUnit === "rial" ? Math.round(rawInput / 10) : rawInput;
+      }
+
       function updateSharePreview() {
-        const raw = toEnglishDigits($("expenseAmountInput").value).replace(/\D/g, "");
-        const amount = Number(raw) || 0;
+        const rawInput = parseCleanNumber($("expenseAmountInput").value);
+        const toman = amountUnit === "rial" ? Math.round(rawInput / 10) : rawInput;
+        const rial = amountUnit === "rial" ? rawInput : rawInput * 10;
+
+        // Live dual-unit conversion badge + Persian words
+        const convEl = $("amountConversionText");
+        const wordsEl = $("amountWordsText");
+        if (convEl) {
+          convEl.textContent = "معادل: " + formatToman(toman) + "  |  " + formatRial(rial);
+        }
+        if (wordsEl) {
+          if (toman > 0) {
+            wordsEl.textContent = numberToPersianWords(toman) + " تومان";
+          } else {
+            wordsEl.textContent = "مبلغ را به تومان یا ریال وارد کنید";
+          }
+        }
+
+        // Per-person share preview (handles 1 or multiple participants safely)
         const count = selectedSplitIds.size;
-        if (amount > 0 && count > 0) {
-          const perPerson = Math.round(amount / count);
-          $("sharePreviewValue").textContent = formatToman(perPerson) + " تومان (" + count + " نفر)";
+        const countEl = $("sharePreviewCount");
+        const valEl = $("sharePreviewValue");
+        const rialEl = $("sharePreviewRial");
+        if (countEl) {
+          countEl.textContent = toPersianDigits(count) + " نفر انتخاب شده";
+        }
+        if (toman > 0 && count > 0) {
+          const perPersonToman = Math.round(toman / count);
+          valEl.textContent = formatToman(perPersonToman);
+          if (rialEl) rialEl.textContent = formatRial(perPersonToman * 10);
         } else {
-          $("sharePreviewValue").textContent = "۰ تومان";
+          valEl.textContent = "۰ تومان";
+          if (rialEl) rialEl.textContent = "۰ ریال";
         }
       }
 
@@ -2939,7 +3137,7 @@ function renderHtml() {
           ...appState.settlements.map((s) => ({ type: "settlement", date: s.createdAt, data: s })),
         ].sort((a, b) => new Date(b.date) - new Date(a.date));
 
-        $("historyCountBadge").textContent = String(items.length);
+        $("historyCountBadge").textContent = toPersianDigits(items.length);
         const container = $("historyList");
 
         if (items.length === 0) {
@@ -2970,7 +3168,7 @@ function renderHtml() {
                     '<div class="history-sub" style="font-size:11px;color:var(--text-dim)">' + formatRelativeTime(e.createdAt) + "</div>" +
                   "</div>" +
                   '<div class="history-right">' +
-                    '<div class="history-amount num" style="color:#f8fafc">' + formatToman(e.amount) + ' <span style="font-size:10.5px;color:var(--text-muted)">ت</span></div>' +
+                    '<div class="history-amount num" style="color:#f8fafc">' + formatToman(safeInt(e.amount)) + "</div>" +
                     '<button type="button" class="delete-mini" data-del-exp="' + escapeHtml(e.id) + '">حذف</button>' +
                   "</div>" +
                 "</div>"
@@ -2996,7 +3194,7 @@ function renderHtml() {
                     thumb +
                   "</div>" +
                   '<div class="history-right">' +
-                    '<div class="history-amount num" style="color:#34d399">' + formatToman(s.amount) + ' <span style="font-size:10.5px">ت</span></div>' +
+                    '<div class="history-amount num" style="color:#34d399">' + formatToman(safeInt(s.amount)) + "</div>" +
                     '<button type="button" class="delete-mini" data-del-stl="' + escapeHtml(s.id) + '">لغو</button>' +
                   "</div>" +
                 "</div>"
@@ -3043,17 +3241,17 @@ function renderHtml() {
       function openProfileSheet(memberId) {
         const m = getMember(memberId);
         if (!m) return;
-        const bal = appState.balances[m.id] || 0;
-        const paid = appState.paidTotals[m.id] || 0;
-        const share = appState.shareTotals[m.id] || 0;
+        const bal = safeInt(appState.balances[m.id]);
+        const paid = safeInt(appState.paidTotals[m.id]);
+        const share = safeInt(appState.shareTotals[m.id]);
 
-        let balLabel = "تسویه کامل";
+        let balLabel = "تسویه کامل (۰ تومان)";
         let balColor = "#94a3b8";
         if (bal > 0) {
-          balLabel = "طلبکار: +" + formatToman(bal) + " تومان";
+          balLabel = "طلبکار: +" + formatToman(bal);
           balColor = "#34d399";
         } else if (bal < 0) {
-          balLabel = "بدهکار: " + formatToman(Math.abs(bal)) + " تومان";
+          balLabel = "بدهکار: " + formatToman(Math.abs(bal));
           balColor = "#fda4af";
         }
 
@@ -3085,14 +3283,14 @@ function renderHtml() {
                 if (it.type === "expense") {
                   const e = it.data;
                   const isPayer = e.payerId === m.id;
-                  const shareVal = Math.round(e.amount / Math.max(1, (e.splitAmong || []).length));
+                  const shareVal = Math.round(safeInt(e.amount) / Math.max(1, (e.splitAmong || []).length));
                   return (
                     '<div class="history-item" style="padding:11px">' +
                       '<div class="history-body">' +
                         '<div class="history-title" style="font-size:13px">' + escapeHtml(e.reason) + "</div>" +
-                        '<div class="history-sub">' + (isPayer ? "پرداخت کرده" : "سهم در دنگ (" + formatToman(shareVal) + " ت)") + " • " + formatRelativeTime(e.createdAt) + "</div>" +
+                        '<div class="history-sub">' + (isPayer ? "پرداخت کرده" : "سهم در دنگ (" + formatToman(shareVal) + ")") + " • " + formatRelativeTime(e.createdAt) + "</div>" +
                       "</div>" +
-                      '<div class="history-amount num" style="font-size:13px;color:' + (isPayer ? "#34d399" : "#cbd5e1") + '">' + formatToman(e.amount) + " ت</div>" +
+                      '<div class="history-amount num" style="font-size:13px;color:' + (isPayer ? "#34d399" : "#cbd5e1") + '">' + formatToman(safeInt(e.amount)) + "</div>" +
                     "</div>"
                   );
                 } else {
@@ -3105,7 +3303,7 @@ function renderHtml() {
                         '<div class="history-title" style="font-size:13px">' + (sent ? "پرداخت به " : "دریافت از ") + escapeHtml(other?.name || "؟") + (s.verifiedByAi ? ' <span class="tag-ai">✨ AI</span>' : "") + "</div>" +
                         '<div class="history-sub">' + escapeHtml(s.trackingCode || "") + " • " + formatRelativeTime(s.createdAt) + "</div>" +
                       "</div>" +
-                      '<div class="history-amount num" style="font-size:13px;color:#34d399">' + formatToman(s.amount) + " ت</div>" +
+                      '<div class="history-amount num" style="font-size:13px;color:#34d399">' + formatToman(safeInt(s.amount)) + "</div>" +
                     "</div>"
                   );
                 }
@@ -3129,7 +3327,7 @@ function renderHtml() {
             '<button type="button" class="btn-secondary" id="profileAddDongBtn">➕ ثبت دنگ برای ' + escapeHtml(m.name) + "</button>" +
           "</div>" +
           (memberDebt
-            ? '<button type="button" class="btn-primary" id="profileQuickSettleBtn" style="width:100%">💳 تسویه فوری بدهی (' + formatToman(memberDebt.amount) + " تومان)</button>"
+            ? '<button type="button" class="btn-primary" id="profileQuickSettleBtn" style="width:100%">💳 تسویه فوری بدهی (' + formatToman(safeInt(memberDebt.amount)) + ")</button>"
             : "") +
           '<div class="divider"></div>' +
           '<div style="font-size:13.5px;font-weight:800">تاریخچه تراکنش‌های ' + escapeHtml(m.name) + "</div>" +
@@ -3239,10 +3437,17 @@ function renderHtml() {
           cardHtml +
           '<div class="copy-box">' +
             "<div>" +
-              '<div class="copy-box-label">مبلغ دقیق تسویه</div>' +
-              '<div class="copy-box-val num" style="color:#6ee7b7">' + formatToman(debt.amount) + " تومان</div>" +
+              '<div class="copy-box-label">مبلغ به تومان</div>' +
+              '<div class="copy-box-val num" style="color:#6ee7b7">' + formatToman(safeInt(debt.amount)) + "</div>" +
             "</div>" +
-            '<button type="button" class="copy-btn" id="settleCopyAmountBtn">کپی مبلغ</button>' +
+            '<button type="button" class="copy-btn" id="settleCopyTomanBtn">کپی تومان</button>' +
+          "</div>" +
+          '<div class="copy-box">' +
+            "<div>" +
+              '<div class="copy-box-label">مبلغ به ریال (برای اپ‌های بانکی)</div>' +
+              '<div class="copy-box-val num" style="color:#67e8f9">' + formatRial(safeInt(debt.amount) * 10) + "</div>" +
+            "</div>" +
+            '<button type="button" class="copy-btn" id="settleCopyRialBtn">کپی ریال</button>' +
           "</div>" +
           '<div class="copy-box">' +
             "<div>" +
@@ -3276,7 +3481,12 @@ function renderHtml() {
             openMemberModal(toM);
           });
         }
-        $("settleCopyAmountBtn").addEventListener("click", () => copyText(String(debt.amount), "مبلغ کپی شد ✓"));
+        $("settleCopyTomanBtn").addEventListener("click", () =>
+          copyText(String(safeInt(debt.amount)), "مبلغ به تومان کپی شد ✓")
+        );
+        $("settleCopyRialBtn").addEventListener("click", () =>
+          copyText(String(safeInt(debt.amount) * 10), "مبلغ به ریال کپی شد ✓")
+        );
         $("settleCopyCodeBtn").addEventListener("click", () => copyText(trackingCode, "کد رهگیری کپی شد ✓"));
 
         $("receiptFileInput").addEventListener("change", async (e) => {
@@ -3384,17 +3594,17 @@ function renderHtml() {
       function copyGroupReport() {
         const lines = [];
         lines.push("📊 *گزارش دُنگ گروهی*");
-        lines.push("💰 جمع کل هزینه‌ها: " + formatToman(appState.totalSpent) + " تومان");
+        lines.push("💰 جمع کل هزینه‌ها: " + formatToman(safeInt(appState.totalSpent)));
         lines.push("");
         lines.push("👥 *وضعیت اعضا:*");
         for (const m of appState.members) {
-          const b = appState.balances[m.id] || 0;
+          const b = safeInt(appState.balances[m.id]);
           if (b > 0) {
-            lines.push("🟢 " + m.name + ": طلبکار " + formatToman(b) + " تومان");
+            lines.push("🟢 " + m.name + ": طلبکار " + formatToman(b));
           } else if (b < 0) {
-            lines.push("🔴 " + m.name + ": بدهکار " + formatToman(Math.abs(b)) + " تومان");
+            lines.push("🔴 " + m.name + ": بدهکار " + formatToman(Math.abs(b)));
           } else {
-            lines.push("⚪ " + m.name + ": تسویه");
+            lines.push("⚪ " + m.name + ": تسویه (۰ تومان)");
           }
         }
         lines.push("");
@@ -3406,8 +3616,11 @@ function renderHtml() {
             const fromM = getMember(d.fromId);
             const toM = getMember(d.toId);
             if (!fromM || !toM) continue;
+            const amt = safeInt(d.amount);
             const cardPart = toM.cardNumber ? " (کارت: " + formatCard(toM.cardNumber) + ")" : "";
-            lines.push("• " + fromM.name + " ⬅️ " + toM.name + ": *" + formatToman(d.amount) + " تومان*" + cardPart);
+            lines.push(
+              "• " + fromM.name + " ⬅️ " + toM.name + ": *" + formatToman(amt) + "* (" + formatRial(amt * 10) + ")" + cardPart
+            );
           }
         }
         copyText(lines.join("\\n"), "گزارش گروهی برای تلگرام/واتساپ کپی شد 📋");
@@ -3454,19 +3667,61 @@ function renderHtml() {
           }
         });
 
-        // Live 3-digit comma formatting on expense amount input
+        // Unit toggle (تومان | ریال) — keeps internal storage strictly in Toman
+        document.querySelectorAll("[data-unit]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const nextUnit = btn.getAttribute("data-unit");
+            if (nextUnit === amountUnit) return;
+            const currentVal = parseCleanNumber($("expenseAmountInput").value);
+            if (currentVal > 0) {
+              const converted = nextUnit === "rial" ? currentVal * 10 : Math.round(currentVal / 10);
+              $("expenseAmountInput").value = converted > 0 ? formatAsciiWithCommas(converted) : "";
+            }
+            amountUnit = nextUnit;
+            document.querySelectorAll("[data-unit]").forEach((b) => {
+              const active = b.getAttribute("data-unit") === amountUnit;
+              b.classList.toggle("active", active);
+              b.setAttribute("aria-pressed", active ? "true" : "false");
+            });
+            $("amountUnitSuffix").textContent = amountUnit === "rial" ? "ریال" : "تومان";
+            $("amountFieldLabel").textContent = amountUnit === "rial" ? "مبلغ کل (ریال)" : "مبلغ کل (تومان)";
+            $("expenseAmountInput").placeholder = amountUnit === "rial" ? "مثلاً ۲,۵۰۰,۰۰۰" : "مثلاً ۲۵۰,۰۰۰";
+            updateSharePreview();
+          });
+        });
+
+        // Live 3-digit comma formatting on expense amount input with smooth cursor preservation
         $("expenseAmountInput").addEventListener("input", (e) => {
-          const digits = toEnglishDigits(e.target.value).replace(/\D/g, "");
-          e.target.value = digits ? Number(digits).toLocaleString("en-US") : "";
+          const input = e.target;
+          const prevVal = input.value;
+          const selStart = input.selectionStart ?? prevVal.length;
+          const digitsBeforeCaret = toEnglishDigits(prevVal.slice(0, selStart)).replace(/\\D/g, "").length;
+
+          const num = parseCleanNumber(prevVal);
+          const formatted = num > 0 ? formatAsciiWithCommas(num) : "";
+          input.value = formatted;
+
+          if (formatted && typeof input.setSelectionRange === "function") {
+            let newPos = 0;
+            let seenDigits = 0;
+            while (newPos < formatted.length && seenDigits < digitsBeforeCaret) {
+              if (/[0-9]/.test(formatted[newPos])) seenDigits++;
+              newPos++;
+            }
+            try {
+              input.setSelectionRange(newPos, newPos);
+            } catch {}
+          }
           updateSharePreview();
         });
 
-        // Quick amount chips
+        // Quick amount chips (never NaN, works stacked in either Toman or Rial mode)
         $("quickAmountChips").querySelectorAll("[data-add]").forEach((btn) => {
           btn.addEventListener("click", () => {
-            const current = Number(toEnglishDigits($("expenseAmountInput").value).replace(/\D/g, "")) || 0;
-            const next = current + Number(btn.getAttribute("data-add"));
-            $("expenseAmountInput").value = next.toLocaleString("en-US");
+            const current = parseCleanNumber($("expenseAmountInput").value);
+            const delta = parseCleanNumber(btn.getAttribute("data-add"));
+            const next = current + delta;
+            $("expenseAmountInput").value = next > 0 ? formatAsciiWithCommas(next) : "";
             updateSharePreview();
           });
         });
@@ -3481,12 +3736,13 @@ function renderHtml() {
           renderExpenseFormSelectors();
         });
 
-        // Submit Expense
+        // Submit Expense (always stores Toman in DONG_KV)
         $("expenseForm").addEventListener("submit", async (e) => {
           e.preventDefault();
-          const amount = Number(toEnglishDigits($("expenseAmountInput").value).replace(/\D/g, "")) || 0;
-          if (amount <= 0) {
+          const amount = getEnteredAmountToman();
+          if (!Number.isFinite(amount) || amount <= 0) {
             showToast("لطفاً مبلغ معتبر وارد کنید.", true);
+            $("expenseAmountInput").focus();
             return;
           }
           if (!selectedPayerId) {
@@ -3515,7 +3771,7 @@ function renderHtml() {
             $("expenseReasonInput").value = "";
             $("reasonChips").querySelectorAll(".chip").forEach((c) => c.classList.remove("selected"));
             updateSharePreview();
-            showToast("دنگ با موفقیت ثبت شد ✅");
+            showToast("دنگ (" + formatToman(amount) + ") با موفقیت ثبت شد ✅");
             switchTab("settlements");
           } catch (err) {
             showToast(err.message, true);
@@ -3527,7 +3783,7 @@ function renderHtml() {
 
         // Member card live formatting + bank detection
         $("memberCardInput").addEventListener("input", (e) => {
-          const clean = toEnglishDigits(e.target.value).replace(/\D/g, "").slice(0, 16);
+          const clean = toEnglishDigits(e.target.value).replace(/\\D/g, "").slice(0, 16);
           e.target.value = formatCard(clean);
           $("detectedBankBadge").textContent = detectBankName(clean);
         });
@@ -3568,7 +3824,7 @@ function renderHtml() {
           e.preventDefault();
           const editId = $("memberEditId").value;
           const name = $("memberNameInput").value.trim();
-          const cardNumber = toEnglishDigits($("memberCardInput").value).replace(/\D/g, "");
+          const cardNumber = toEnglishDigits($("memberCardInput").value).replace(/\\D/g, "");
           if (!name) {
             showToast("نام عضو را وارد کنید.", true);
             return;
