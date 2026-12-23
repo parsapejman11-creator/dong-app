@@ -1,12 +1,19 @@
 /**
  * Dong App (دُنگ) — Online Group Expense & Settlement Splitter
- * Runtime: Cloudflare Workers + Cloudflare KV (binding: DONG_KV) + optional Gemini 2.5 Flash Vision
+ * Runtime: Cloudflare Workers + Cloudflare KV (binding: DONG_KV) + optional Gemini Vision
  */
 
 const STATE_KEY = "dong:state:v1";
+const SESSION_PREFIX = "dong:session:";
+const SESSION_COOKIE_NAME = "dong_session";
+const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+const GEMINI_MODEL_CACHE_KEY = "dong:gemini:model_cache:v1";
+const GEMINI_MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 const MAX_AVATAR_BYTES = 80_000; // ~60KB base64 safety cap for 150x150 WebP/JPEG
 const MAX_RECEIPT_B64_CHARS = 5_500_000; // ~4MB image cap
-const GEMINI_MODEL = "gemini-2.5-flash";
+const MAX_ACTIVITY_LOG = 200;
+const PBKDF2_ITERATIONS = 100_000;
 
 const DEFAULT_MEMBERS = [
   { id: "m_ahura", name: "اهورا", cardNumber: "", avatar: "", color: "#10b981" },
@@ -29,7 +36,7 @@ const MEMBER_COLORS = [
 ];
 
 // ============================================================================
-// Helpers: Digits, Crypto, Logging, JSON Responses
+// Helpers: Digits, Crypto, Auth, Logging, JSON Responses
 // ============================================================================
 
 function toEnglishDigits(input) {
@@ -47,6 +54,15 @@ function parseCleanNumber(val) {
   if (!digits) return 0;
   const n = Number(digits);
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function normalizeUsername(input) {
+  return toEnglishDigits(input)
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "_")
+    .replace(/[^a-z0-9._\-\u0600-\u06ff]/g, "")
+    .slice(0, 32);
 }
 
 function normalizeCardNumber(input) {
@@ -72,21 +88,139 @@ function generateTrackingCode() {
   return `#DG-${num}`;
 }
 
-async function sha256Hex(str) {
-  const data = new TextEncoder().encode(str);
-  const hashBuf = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(hashBuf))
+function bytesToHex(bytes) {
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-function jsonResponse(data, status = 200) {
+function hexToBytes(hex) {
+  const clean = String(hex || "");
+  if (clean.length % 2 !== 0) return new Uint8Array(0);
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToBase64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function generateSessionToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
+}
+
+function timingSafeEqualHex(a, b) {
+  const ba = hexToBytes(a);
+  const bb = hexToBytes(b);
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  return diff === 0;
+}
+
+async function sha256Hex(str) {
+  const data = new TextEncoder().encode(str);
+  const hashBuf = await crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(new Uint8Array(hashBuf));
+}
+
+async function hashPassword(password, saltHex = null) {
+  const salt = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(String(password)),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    256
+  );
+  return {
+    saltHex: bytesToHex(salt),
+    hashHex: bytesToHex(new Uint8Array(bits)),
+  };
+}
+
+async function verifyPassword(password, saltHex, expectedHashHex) {
+  if (!saltHex || !expectedHashHex) return false;
+  const { hashHex } = await hashPassword(password, saltHex);
+  return timingSafeEqualHex(hashHex, expectedHashHex);
+}
+
+function parseCookies(cookieHeader) {
+  const out = Object.create(null);
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function extractSessionToken(request) {
+  const authHeader = request.headers.get("Authorization") || "";
+  if (authHeader.startsWith("Bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(request.headers.get("Cookie"));
+  return cookies[SESSION_COOKIE_NAME] || "";
+}
+
+function buildSessionCookie(token, url) {
+  const isSecure = url.protocol === "https:";
+  return [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    isSecure ? "Secure" : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+function buildClearSessionCookie(url) {
+  const isSecure = url.protocol === "https:";
+  return [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "Max-Age=0",
+    "HttpOnly",
+    "SameSite=Lax",
+    isSecure ? "Secure" : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
     },
   });
 }
@@ -105,21 +239,55 @@ function logEvent(level, message, meta = {}) {
   }
 }
 
+function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    role: user.role === "admin" ? "admin" : "member",
+    memberId: user.memberId || "",
+    createdAt: user.createdAt,
+  };
+}
+
 // ============================================================================
-// KV State Management & Accounting Engine
+// KV State Management, Migration, Sessions & Accounting Engine
 // ============================================================================
 
 function createSeedState() {
   const now = new Date().toISOString();
   return {
-    version: 1,
+    version: 2,
     createdAt: now,
     updatedAt: now,
-    members: DEFAULT_MEMBERS.map((m) => ({ ...m, createdAt: now })),
+    members: DEFAULT_MEMBERS.map((m) => ({ ...m, linkedUserId: "", createdAt: now })),
+    users: [],
     expenses: [],
     settlements: [],
     usedReceiptRefs: [], // [{ ref, hash, settlementId, createdAt }]
+    activityLog: [], // [{ id, action, actorUserId, actorName, summary, targetId, createdAt }]
   };
+}
+
+function migrateState(raw) {
+  if (!Array.isArray(raw.users)) raw.users = [];
+  if (!Array.isArray(raw.expenses)) raw.expenses = [];
+  if (!Array.isArray(raw.settlements)) raw.settlements = [];
+  if (!Array.isArray(raw.usedReceiptRefs)) raw.usedReceiptRefs = [];
+  if (!Array.isArray(raw.activityLog)) raw.activityLog = [];
+
+  for (const m of raw.members) {
+    if (m.linkedUserId === undefined) m.linkedUserId = "";
+  }
+  for (const e of raw.expenses) {
+    // Existing KV expenses without status stay "approved" so zero existing balances break!
+    if (!e.status) e.status = "approved";
+    if (e.createdByUserId === undefined) e.createdByUserId = "";
+    if (e.createdByName === undefined) e.createdByName = "";
+  }
+  raw.version = 2;
+  return raw;
 }
 
 async function loadState(env) {
@@ -133,10 +301,7 @@ async function loadState(env) {
     logEvent("info", "seeded default dong state", { membersCount: seeded.members.length });
     return seeded;
   }
-  if (!Array.isArray(raw.expenses)) raw.expenses = [];
-  if (!Array.isArray(raw.settlements)) raw.settlements = [];
-  if (!Array.isArray(raw.usedReceiptRefs)) raw.usedReceiptRefs = [];
-  return raw;
+  return migrateState(raw);
 }
 
 async function saveState(env, state) {
@@ -144,13 +309,51 @@ async function saveState(env, state) {
     throw new Error("KV_BINDING_MISSING");
   }
   state.updatedAt = new Date().toISOString();
+  if (Array.isArray(state.activityLog) && state.activityLog.length > MAX_ACTIVITY_LOG) {
+    state.activityLog = state.activityLog.slice(0, MAX_ACTIVITY_LOG);
+  }
   await env.DONG_KV.put(STATE_KEY, JSON.stringify(state));
   return state;
 }
 
+function addActivity(state, { action, actorUser, summary, targetId = "" }) {
+  if (!Array.isArray(state.activityLog)) state.activityLog = [];
+  state.activityLog.unshift({
+    id: generateId("act"),
+    action,
+    actorUserId: actorUser?.id || "",
+    actorName: actorUser?.displayName || actorUser?.username || "سیستم",
+    summary: String(summary || "").slice(0, 180),
+    targetId,
+    createdAt: new Date().toISOString(),
+  });
+  if (state.activityLog.length > MAX_ACTIVITY_LOG) {
+    state.activityLog = state.activityLog.slice(0, MAX_ACTIVITY_LOG);
+  }
+}
+
+async function createSession(env, userId) {
+  const token = generateSessionToken();
+  const payload = { userId, createdAt: new Date().toISOString() };
+  await env.DONG_KV.put(SESSION_PREFIX + token, JSON.stringify(payload), {
+    expirationTtl: SESSION_TTL_SECONDS,
+  });
+  return token;
+}
+
+async function getSessionAuth(request, env, state) {
+  const token = extractSessionToken(request);
+  if (!token) return null;
+  const session = await env.DONG_KV.get(SESSION_PREFIX + token, "json");
+  if (!session || !session.userId) return null;
+  const user = state.users.find((u) => u.id === session.userId);
+  if (!user) return null;
+  return { user, token };
+}
+
 /**
  * Compute exact net balances per member and minimum-transaction settlements.
- * Positive balance = creditor (طلبکار), Negative balance = debtor (بدهکار).
+ * Only approved expenses count toward balances; pending expenses await 1-click approval.
  */
 function computeAccounting(state) {
   const balancesExact = Object.create(null);
@@ -164,9 +367,16 @@ function computeAccounting(state) {
   }
 
   let totalSpent = 0;
+  let pendingCount = 0;
 
   for (const exp of state.expenses) {
-    const amount = Number(exp.amount) || 0;
+    if (exp.status === "pending") {
+      pendingCount++;
+      continue;
+    }
+    if (exp.status === "rejected") continue;
+
+    const amount = parseCleanNumber(exp.amount);
     if (amount <= 0) continue;
     const validSplit = (exp.splitAmong || []).filter((id) => id in balancesExact);
     if (validSplit.length === 0 || !(exp.payerId in balancesExact)) continue;
@@ -183,14 +393,10 @@ function computeAccounting(state) {
   }
 
   for (const st of state.settlements) {
-    const amount = Number(st.amount) || 0;
+    const amount = parseCleanNumber(st.amount);
     if (amount <= 0) continue;
-    if (st.fromId in balancesExact) {
-      balancesExact[st.fromId] += amount;
-    }
-    if (st.toId in balancesExact) {
-      balancesExact[st.toId] -= amount;
-    }
+    if (st.fromId in balancesExact) balancesExact[st.fromId] += amount;
+    if (st.toId in balancesExact) balancesExact[st.toId] -= amount;
   }
 
   const balances = Object.create(null);
@@ -200,14 +406,10 @@ function computeAccounting(state) {
   for (const m of state.members) {
     const rounded = Math.round(balancesExact[m.id]);
     balances[m.id] = Math.abs(rounded) <= 1 ? 0 : rounded;
-    if (balances[m.id] > 1) {
-      creditors.push({ id: m.id, amount: balances[m.id] });
-    } else if (balances[m.id] < -1) {
-      debtors.push({ id: m.id, amount: -balances[m.id] });
-    }
+    if (balances[m.id] > 1) creditors.push({ id: m.id, amount: balances[m.id] });
+    else if (balances[m.id] < -1) debtors.push({ id: m.id, amount: -balances[m.id] });
   }
 
-  // Greedy minimum-transaction matching (largest debtor -> largest creditor)
   creditors.sort((a, b) => b.amount - a.amount);
   debtors.sort((a, b) => b.amount - a.amount);
 
@@ -233,6 +435,7 @@ function computeAccounting(state) {
 
   return {
     totalSpent: Math.round(totalSpent),
+    pendingCount,
     balances,
     paidTotals: Object.fromEntries(
       Object.entries(paidTotals).map(([k, v]) => [k, Math.round(v)])
@@ -244,54 +447,189 @@ function computeAccounting(state) {
   };
 }
 
-function buildPublicPayload(state, env) {
+function buildPublicPayload(state, env, currentUser = null) {
   const accounting = computeAccounting(state);
   return {
     members: state.members,
     expenses: state.expenses,
     settlements: state.settlements,
+    activityLog: (state.activityLog || []).slice(0, 80),
     ...accounting,
+    currentUser: sanitizeUser(currentUser),
+    hasAnyUser: state.users.length > 0,
     aiEnabled: Boolean(env && env.GEMINI_API_KEY),
+    geminiModel: (env && env.GEMINI_MODEL) || DEFAULT_GEMINI_MODEL,
     updatedAt: state.updatedAt,
     serverTime: new Date().toISOString(),
   };
 }
 
 // ============================================================================
-// Gemini 2.5 Flash Vision Receipt Verification
+// Gemini Vision Receipt Verification (Smart Model Selection + Real Diagnostics)
 // ============================================================================
 
-async function verifyReceiptWithGemini(apiKey, { imageBase64, mimeType, expectedAmount, toMember }) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const EXCLUDED_MODEL_SUBSTRINGS = [
+  "flash-lite",
+  "lite",
+  "nano",
+  "embedding",
+  "embed",
+  "tts",
+  "imagen",
+  "veo",
+  "audio",
+  "aqa",
+  "bisect",
+  "learnlm",
+  "gemma",
+  "robotics",
+];
+
+function isUsableVisionModelName(rawName) {
+  const short = String(rawName || "").replace(/^models\//, "").toLowerCase();
+  if (!short.includes("gemini")) return false;
+  if (EXCLUDED_MODEL_SUBSTRINGS.some((bad) => short.includes(bad))) return false;
+  // Exclude legacy 1.0 and 1.5 models
+  if (/gemini-1\.(0|5)/.test(short)) return false;
+  return short.includes("flash") || short.includes("pro");
+}
+
+function scoreVisionModel(rawName) {
+  const short = String(rawName || "").replace(/^models\//, "").toLowerCase();
+  if (short === "gemini-2.5-flash") return 1000;
+  if (/^gemini-2\.5-flash/.test(short) && !short.includes("image") && !short.includes("thinking")) return 950;
+  if (/^gemini-3/.test(short) && short.includes("flash")) return 930;
+  if (/^gemini-2\.0-flash$/.test(short)) return 880;
+  if (short.includes("flash") && !short.includes("preview") && !short.includes("exp")) return 860;
+  if (short.includes("flash")) return 820;
+  if (short.includes("pro") && !short.includes("preview") && !short.includes("exp")) return 760;
+  if (short.includes("pro")) return 720;
+  return 100;
+}
+
+async function listUsableGeminiModels(apiKey) {
+  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+    method: "GET",
+    headers: { "x-goog-api-key": apiKey },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    return { ok: false, status: res.status, errorText: errText.slice(0, 400), models: [] };
+  }
+  const data = await res.json().catch(() => ({}));
+  const all = Array.isArray(data.models) ? data.models : [];
+  const usable = all
+    .filter(
+      (m) =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes("generateContent") &&
+        isUsableVisionModelName(m.name)
+    )
+    .map((m) => String(m.name).replace(/^models\//, ""))
+    .sort((a, b) => scoreVisionModel(b) - scoreVisionModel(a));
+
+  return { ok: true, status: 200, errorText: "", models: usable };
+}
+
+function classifyGeminiHttpError(status, errText, modelName) {
+  const lower = String(errText || "").toLowerCase();
+  if (
+    status === 400 &&
+    (lower.includes("location") ||
+      lower.includes("region") ||
+      lower.includes("country") ||
+      lower.includes("not supported"))
+  ) {
+    return {
+      code: "GEMINI_REGION_BLOCKED",
+      message: "سرویس Google Gemini به دلیل محدودیت موقعیت جغرافیایی سرور درخواست را رد کرد (کد 400).",
+    };
+  }
+  if (status === 401 || status === 403 || lower.includes("api_key_invalid") || lower.includes("api key not valid")) {
+    return {
+      code: "GEMINI_AUTH_ERROR",
+      message: `کلید GEMINI_API_KEY نامعتبر است یا دسترسی ندارد (کد ${status}).`,
+    };
+  }
+  if (status === 404) {
+    return {
+      code: "GEMINI_MODEL_NOT_FOUND",
+      message: `مدل انتخاب‌شده (${modelName}) روی این کلید API فعال نیست (کد 404).`,
+    };
+  }
+  if (status === 429) {
+    return {
+      code: "GEMINI_RATE_LIMIT",
+      message: "محدودیت سهمیه یا تعداد درخواست Gemini API (کد 429).",
+    };
+  }
+  let detail = "";
+  try {
+    const parsed = JSON.parse(errText);
+    detail = parsed?.error?.message ? String(parsed.error.message).slice(0, 140) : "";
+  } catch {
+    detail = String(errText || "").slice(0, 120);
+  }
+  return {
+    code: `GEMINI_HTTP_${status}`,
+    message: `خطای سرویس Gemini (کد ${status})${detail ? ": " + detail : ""}`,
+  };
+}
+
+async function resolvePreferredGeminiModel(env) {
+  if (env?.GEMINI_MODEL) return String(env.GEMINI_MODEL).trim();
+  if (env?.DONG_KV) {
+    try {
+      const cached = await env.DONG_KV.get(GEMINI_MODEL_CACHE_KEY, "json");
+      if (cached?.model && isUsableVisionModelName(cached.model)) {
+        return cached.model;
+      }
+    } catch {}
+  }
+  return DEFAULT_GEMINI_MODEL;
+}
+
+async function cacheGeminiModel(env, modelName) {
+  if (!env?.DONG_KV || !modelName) return;
+  try {
+    await env.DONG_KV.put(
+      GEMINI_MODEL_CACHE_KEY,
+      JSON.stringify({ model: modelName, cachedAt: new Date().toISOString() }),
+      { expirationTtl: GEMINI_MODEL_CACHE_TTL_SECONDS }
+    );
+  } catch {}
+}
+
+async function callGeminiVisionOnce(apiKey, modelName, { imageBase64, mimeType, expectedAmount, toMember }) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
 
   const cardHint = toMember.cardNumber
     ? `Expected recipient card number: ${toMember.cardNumber} (last 4 digits: ${toMember.cardNumber.slice(-4)}).`
     : "Recipient card number is not configured.";
 
   const prompt = [
-    "You are an expert Iranian bank transfer receipt (رسید کارت‌به‌کارت / شتابی) verifier.",
-    "Analyze the provided receipt image carefully and return ONLY a valid JSON object (no markdown).",
-    `Expected transfer amount: ${expectedAmount} Toman (which equals ${expectedAmount * 10} Rial).`,
+    "You are an expert Iranian bank transfer receipt (رسید کارت‌به‌کارت / شتابی / عابربانک) verifier.",
+    "Carefully read the Persian text and digits (including ATM thermal paper receipts and mobile bank screenshots).",
+    `Expected transfer amount: ${expectedAmount} Toman (equals ${expectedAmount * 10} Rial).`,
     `Expected recipient name: ${toMember.name}. ${cardHint}`,
     "Rules:",
-    "1. Iranian bank receipts (آپ، بلو، همراه بانک، تاپ، شاپرک، سکه و...) often show amounts in Rial (ریال) or Toman (تومان). Identify the currency carefully.",
-    "2. Convert all Persian/Arabic numerals to ASCII digits.",
-    "3. Extract the transaction reference/tracking number (شماره پیگیری / کد پیگیری / شماره ارجاع) if visible.",
-    "4. Check if the transfer status explicitly indicates success (موفق / تراکنش موفق / انتقال وجه انجام شد).",
-    "Return JSON with this exact schema:",
+    "1. Iranian ATM receipts almost always print amounts in Rial (ریال). Mobile apps may print Toman (تومان) or Rial (ریال). Convert ALL Persian/Arabic digits to ASCII integers.",
+    "2. Populate amountRial if shown in Rial, and amountToman if shown in Toman (if only one is shown, compute the other by multiplying/dividing by 10).",
+    "3. Extract trackingNumber (شماره پیگیری / کد پیگیری / شماره ارجاع), date, time, bankName, destinationCard, and destinationName if visible.",
+    "4. Set isSuccessful=true ONLY if the receipt clearly shows a completed/successful transfer (موفق / تراکنش موفق / انجام شد).",
+    "5. Return ONLY a strict valid JSON object with NO markdown fences and this exact schema:",
     JSON.stringify({
       isReceipt: true,
       isSuccessful: true,
-      rawAmount: 0,
-      currency: "rial | toman | unknown",
+      amountRial: 0,
       amountToman: 0,
-      destinationCard: "digits or masked string or null",
-      destinationCardLast4: "4 digits or null",
-      destinationName: "string or null",
-      referenceNumber: "string or null",
-      bankName: "string or null",
-      confidence: 0.95,
-      reasonFa: "توضیح کوتاه فارسی درباره نتیجه بررسی رسید",
+      destinationCard: null,
+      destinationName: null,
+      trackingNumber: null,
+      date: null,
+      time: null,
+      bankName: null,
+      notes: "توضیح کوتاه فارسی",
     }),
   ].join("\n");
 
@@ -324,25 +662,80 @@ async function verifyReceiptWithGemini(apiKey, { imageBase64, mimeType, expected
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    logEvent("error", "gemini api request failed", {
+    logEvent("error", "gemini vision request failed", {
+      model: modelName,
       status: res.status,
-      bodyPreview: errText.slice(0, 300),
+      bodyPreview: errText.slice(0, 260),
     });
-    throw new Error(`GEMINI_HTTP_${res.status}`);
+    const classified = classifyGeminiHttpError(res.status, errText, modelName);
+    const err = new Error(classified.message);
+    err.httpStatus = res.status;
+    err.code = classified.code;
+    err.model = modelName;
+    throw err;
   }
 
-  const data = await res.json();
+  const data = await res.json().catch(() => null);
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  const cleaned = rawText
+  const cleaned = String(rawText)
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
 
+  if (!cleaned) {
+    const err = new Error("پاسخ Gemini خالی بود؛ لطفاً تصویر واضح‌تری ارسال کنید.");
+    err.code = "GEMINI_EMPTY_RESPONSE";
+    err.httpStatus = 502;
+    throw err;
+  }
+
   try {
-    return JSON.parse(cleaned);
+    const parsed = JSON.parse(cleaned);
+    return { parsed, modelUsed: modelName };
+  } catch {
+    const preview = cleaned.slice(0, 140);
+    logEvent("error", "gemini json parse failed", { model: modelName, rawPreview: preview });
+    const err = new Error(`پاسخ Gemini قابل خواندن نبود؛ متن خطای برگشتی: ${preview}`);
+    err.code = "GEMINI_PARSE_ERROR";
+    err.httpStatus = 502;
+    throw err;
+  }
+}
+
+async function verifyReceiptWithGemini(env, payload) {
+  const apiKey = env.GEMINI_API_KEY;
+  const primaryModel = await resolvePreferredGeminiModel(env);
+
+  try {
+    return await callGeminiVisionOnce(apiKey, primaryModel, payload);
   } catch (err) {
-    logEvent("error", "gemini json parse failed", { rawPreview: cleaned.slice(0, 300) });
-    throw new Error("GEMINI_PARSE_ERROR");
+    if (err.httpStatus !== 404) throw err;
+
+    // Auto-discover a working standard non-lite Flash/Pro vision model and retry once
+    logEvent("info", "gemini model 404, discovering usable model", { failedModel: primaryModel });
+    const listRes = await listUsableGeminiModels(apiKey);
+    if (!listRes.ok) {
+      const classified = classifyGeminiHttpError(listRes.status, listRes.errorText, primaryModel);
+      const listErr = new Error(classified.message);
+      listErr.httpStatus = listRes.status;
+      listErr.code = classified.code;
+      throw listErr;
+    }
+
+    const fallbackModel = listRes.models.find((m) => m !== primaryModel);
+    if (!fallbackModel) {
+      const noneErr = new Error(
+        `مدل انتخاب‌شده (${primaryModel}) فعال نیست و هیچ مدل استاندارد Flash/Pro سازگاری روی این کلید API پیدا نشد (کد 404).`
+      );
+      noneErr.httpStatus = 404;
+      noneErr.code = "GEMINI_NO_USABLE_MODEL";
+      throw noneErr;
+    }
+
+    const retryResult = await callGeminiVisionOnce(apiKey, fallbackModel, payload);
+    await cacheGeminiModel(env, fallbackModel);
+    logEvent("info", "cached discovered gemini model", { model: fallbackModel });
+    return retryResult;
   }
 }
 
@@ -350,39 +743,29 @@ function evaluateGeminiResult(ai, expectedAmount, toMember) {
   if (!ai || ai.isReceipt === false) {
     return {
       ok: false,
-      message: ai?.reasonFa || "تصویر ارسال‌شده به نظر رسید بانکی معتبر نیست.",
+      message: ai?.notes || "تصویر ارسال‌شده به نظر رسید بانکی معتبر نیست.",
     };
   }
   if (!ai.isSuccessful) {
     return {
       ok: false,
-      message: ai?.reasonFa || "تراکنش در رسید «موفق» تشخیص داده نشد.",
+      message: ai?.notes || "تراکنش در رسید «موفق» تشخیص داده نشد.",
     };
   }
 
-  // Evaluate amount (handle both Toman and Rial cleanly)
-  const rawAmount = Number(toEnglishDigits(ai.rawAmount ?? 0).replace(/[^\d.]/g, "")) || 0;
-  let parsedToman = Number(toEnglishDigits(ai.amountToman ?? 0).replace(/[^\d.]/g, "")) || 0;
-  const currency = String(ai.currency || "").toLowerCase();
+  const rialVal = parseCleanNumber(ai.amountRial ?? ai.rawAmount ?? 0);
+  const tomanVal = parseCleanNumber(ai.amountToman ?? 0);
+  const toleranceToman = 50;
 
-  if (parsedToman <= 0 && rawAmount > 0) {
-    parsedToman = currency === "rial" ? Math.round(rawAmount / 10) : Math.round(rawAmount);
-  }
+  const matchesToman = tomanVal > 0 && Math.abs(tomanVal - expectedAmount) <= toleranceToman;
+  const matchesRial = rialVal > 0 && Math.abs(rialVal / 10 - expectedAmount) <= toleranceToman;
+  const matchesRialAsToman =
+    rialVal > 0 && tomanVal <= 0 && Math.abs(rialVal - expectedAmount) <= toleranceToman;
 
-  const tolerance = 50; // allow tiny rounding variance (50 Toman)
-  const matchesToman = parsedToman > 0 && Math.abs(parsedToman - expectedAmount) <= tolerance;
-  const matchesRialDirect =
-    rawAmount > 0 &&
-    (currency === "rial" || currency === "unknown") &&
-    Math.abs(rawAmount - expectedAmount * 10) <= tolerance * 10;
-  const matchesTomanDirect =
-    rawAmount > 0 &&
-    (currency === "toman" || currency === "unknown") &&
-    Math.abs(rawAmount - expectedAmount) <= tolerance;
-
-  if (!matchesToman && !matchesRialDirect && !matchesTomanDirect) {
-    const detectedStr = parsedToman
-      ? `${parsedToman.toLocaleString("en-US")} تومان`
+  if (!matchesToman && !matchesRial && !matchesRialAsToman) {
+    const detectedToman = tomanVal > 0 ? tomanVal : rialVal > 0 ? Math.round(rialVal / 10) : 0;
+    const detectedStr = detectedToman
+      ? `${detectedToman.toLocaleString("en-US")} تومان`
       : "نامشخص";
     return {
       ok: false,
@@ -390,17 +773,11 @@ function evaluateGeminiResult(ai, expectedAmount, toMember) {
     };
   }
 
-  // Evaluate destination card if configured on recipient
   const expectedCard = normalizeCardNumber(toMember.cardNumber || "");
   if (expectedCard.length === 16) {
     const expectedLast4 = expectedCard.slice(-4);
-    const extractedLast4 = toEnglishDigits(ai.destinationCardLast4 || "").replace(/\D/g, "").slice(-4);
-    const extractedFull = normalizeCardNumber(ai.destinationCard || "");
-    const cardMatched =
-      (extractedLast4 && extractedLast4 === expectedLast4) ||
-      (extractedFull.length >= 4 && extractedFull.endsWith(expectedLast4));
-
-    if ((extractedLast4 || extractedFull) && !cardMatched) {
+    const extractedDigits = toEnglishDigits(ai.destinationCard || "").replace(/\D/g, "");
+    if (extractedDigits.length >= 4 && !extractedDigits.endsWith(expectedLast4)) {
       return {
         ok: false,
         message: `شماره کارت مقصد در رسید با شماره کارت ${toMember.name} (پایان ${expectedLast4}) مطابقت ندارد.`,
@@ -410,10 +787,15 @@ function evaluateGeminiResult(ai, expectedAmount, toMember) {
 
   return {
     ok: true,
-    detectedAmountToman: matchesRialDirect ? Math.round(rawAmount / 10) : parsedToman || expectedAmount,
-    referenceNumber: normalizeRefNumber(ai.referenceNumber || ""),
+    detectedAmountToman: matchesRial ? Math.round(rialVal / 10) : tomanVal || expectedAmount,
+    referenceNumber: normalizeRefNumber(ai.trackingNumber || ai.referenceNumber || ""),
     bankName: ai.bankName ? String(ai.bankName).slice(0, 60) : "",
-    reasonFa: ai.reasonFa || "رسید با موفقیت توسط هوش مصنوعی تأیید شد.",
+    reasonFa: ai.notes || "رسید با موفقیت توسط هوش مصنوعی تأیید شد.",
+    meta: {
+      date: ai.date ? String(ai.date).slice(0, 30) : "",
+      time: ai.time ? String(ai.time).slice(0, 20) : "",
+      destinationName: ai.destinationName ? String(ai.destinationName).slice(0, 60) : "",
+    },
   };
 }
 
@@ -426,19 +808,249 @@ async function handleApi(request, env, url) {
   const method = request.method.toUpperCase();
 
   try {
-    // GET /api/state
+    // GET /api/state (read-only allowed; mutations strictly require login)
     if (pathname === "/api/state" && method === "GET") {
       const state = await loadState(env);
-      return jsonResponse(buildPublicPayload(state, env));
+      const auth = await getSessionAuth(request, env, state);
+      return jsonResponse(buildPublicPayload(state, env, auth?.user || null));
     }
 
-    // POST /api/members — Add new member
+    // ------------------------------------------------------------------------
+    // Authentication Endpoints
+    // ------------------------------------------------------------------------
+
+    if (pathname === "/api/auth/me" && method === "GET") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) {
+        return jsonResponse({ user: null, member: null, hasAnyUser: state.users.length > 0 });
+      }
+      const member = state.members.find((m) => m.id === auth.user.memberId) || null;
+      return jsonResponse({
+        user: sanitizeUser(auth.user),
+        member,
+        hasAnyUser: true,
+      });
+    }
+
+    if (pathname === "/api/auth/register" && method === "POST") {
+      const body = await request.json().catch(() => null);
+      const state = await loadState(env);
+
+      const username = normalizeUsername(body?.username || "");
+      const displayName = String(body?.displayName || "").trim().slice(0, 40);
+      const password = String(body?.password || "");
+      const cardNumber = normalizeCardNumber(body?.cardNumber || "");
+      const claimMemberId = String(body?.claimMemberId || "").trim();
+
+      if (!username || username.length < 2) {
+        return jsonResponse({ error: "نام کاربری معتبر (حداقل ۲ کاراکتر) وارد کنید." }, 400);
+      }
+      if (!displayName) {
+        return jsonResponse({ error: "نام نمایشی الزامی است." }, 400);
+      }
+      if (password.length < 4) {
+        return jsonResponse({ error: "رمز عبور باید حداقل ۴ کاراکتر باشد." }, 400);
+      }
+      if (cardNumber && cardNumber.length !== 16) {
+        return jsonResponse({ error: "شماره کارت باید دقیقاً ۱۶ رقم باشد." }, 400);
+      }
+      if (state.users.some((u) => u.username === username)) {
+        return jsonResponse({ error: "این نام کاربری قبلاً ثبت شده است." }, 409);
+      }
+
+      let linkedMember = null;
+      if (claimMemberId) {
+        linkedMember = state.members.find((m) => m.id === claimMemberId);
+        if (!linkedMember) {
+          return jsonResponse({ error: "پروفایل عضو انتخاب‌شده پیدا نشد." }, 404);
+        }
+        if (linkedMember.linkedUserId) {
+          return jsonResponse({ error: "این پروفایل قبلاً به یک حساب کاربری متصل شده است." }, 409);
+        }
+      }
+
+      const envAdmin = env?.ADMIN_USERNAME ? normalizeUsername(env.ADMIN_USERNAME) : "";
+      const role = state.users.length === 0 || (envAdmin && username === envAdmin) ? "admin" : "member";
+      const { saltHex, hashHex } = await hashPassword(password);
+      const userId = generateId("u");
+      const now = new Date().toISOString();
+
+      if (linkedMember) {
+        linkedMember.linkedUserId = userId;
+        if (cardNumber) linkedMember.cardNumber = cardNumber;
+      } else {
+        linkedMember = {
+          id: generateId("m"),
+          name: displayName,
+          cardNumber,
+          avatar: "",
+          color: MEMBER_COLORS[state.members.length % MEMBER_COLORS.length],
+          linkedUserId: userId,
+          createdAt: now,
+        };
+        state.members.push(linkedMember);
+      }
+
+      const user = {
+        id: userId,
+        username,
+        displayName,
+        passwordHash: hashHex,
+        salt: saltHex,
+        role,
+        memberId: linkedMember.id,
+        createdAt: now,
+      };
+      state.users.push(user);
+      addActivity(state, {
+        action: "register",
+        actorUser: user,
+        summary: `حساب کاربری ${user.displayName} (${role === "admin" ? "مدیر" : "عضو"}) ساخته شد و به پروفایل ${linkedMember.name} متصل شد.`,
+        targetId: user.id,
+      });
+
+      await saveState(env, state);
+      const token = await createSession(env, user.id);
+      logEvent("info", "user registered", { userId: user.id, role });
+
+      return jsonResponse(
+        {
+          user: sanitizeUser(user),
+          member: linkedMember,
+          token,
+          state: buildPublicPayload(state, env, user),
+        },
+        201,
+        { "Set-Cookie": buildSessionCookie(token, url) }
+      );
+    }
+
+    if (pathname === "/api/auth/login" && method === "POST") {
+      const body = await request.json().catch(() => null);
+      const state = await loadState(env);
+
+      const username = normalizeUsername(body?.username || "");
+      const password = String(body?.password || "");
+      if (!username || !password) {
+        return jsonResponse({ error: "نام کاربری و رمز عبور الزامی است." }, 400);
+      }
+
+      const user = state.users.find((u) => u.username === username);
+      if (!user) {
+        return jsonResponse({ error: "نام کاربری یا رمز عبور اشتباه است." }, 401);
+      }
+
+      const valid = await verifyPassword(password, user.salt, user.passwordHash);
+      if (!valid) {
+        return jsonResponse({ error: "نام کاربری یا رمز عبور اشتباه است." }, 401);
+      }
+
+      const token = await createSession(env, user.id);
+      const member = state.members.find((m) => m.id === user.memberId) || null;
+      logEvent("info", "user logged in", { userId: user.id });
+
+      return jsonResponse(
+        {
+          user: sanitizeUser(user),
+          member,
+          token,
+          state: buildPublicPayload(state, env, user),
+        },
+        200,
+        { "Set-Cookie": buildSessionCookie(token, url) }
+      );
+    }
+
+    if (pathname === "/api/auth/logout" && method === "POST") {
+      const token = extractSessionToken(request);
+      if (token && env?.DONG_KV) {
+        await env.DONG_KV.delete(SESSION_PREFIX + token).catch(() => {});
+      }
+      return jsonResponse({ ok: true }, 200, { "Set-Cookie": buildClearSessionCookie(url) });
+    }
+
+    // ------------------------------------------------------------------------
+    // Admin Diagnostic: GET /api/gemini-status
+    // ------------------------------------------------------------------------
+
+    if (pathname === "/api/gemini-status" && method === "GET") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) {
+        return jsonResponse({ error: "ابتدا وارد حساب کاربری شوید." }, 401);
+      }
+      if (auth.user.role !== "admin") {
+        return jsonResponse({ error: "فقط مدیر گروه به تست اتصال Gemini دسترسی دارد." }, 403);
+      }
+
+      const hasApiKey = Boolean(env && env.GEMINI_API_KEY);
+      const configuredModel = (env && env.GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
+      let cachedModel = "";
+      try {
+        const cached = await env.DONG_KV.get(GEMINI_MODEL_CACHE_KEY, "json");
+        cachedModel = cached?.model || "";
+      } catch {}
+
+      if (!hasApiKey) {
+        return jsonResponse({
+          hasApiKey: false,
+          reachable: false,
+          httpStatus: 0,
+          activeModel: configuredModel,
+          cachedModel,
+          usableModels: [],
+          message: "کلید GEMINI_API_KEY در تنظیمات Cloudflare Workers اضافه نشده است.",
+        });
+      }
+
+      const listRes = await listUsableGeminiModels(env.GEMINI_API_KEY);
+      if (!listRes.ok) {
+        const classified = classifyGeminiHttpError(listRes.status, listRes.errorText, configuredModel);
+        return jsonResponse({
+          hasApiKey: true,
+          reachable: false,
+          httpStatus: listRes.status,
+          activeModel: cachedModel || configuredModel,
+          cachedModel,
+          usableModels: [],
+          code: classified.code,
+          message: classified.message,
+        });
+      }
+
+      const activeModel =
+        (cachedModel && listRes.models.includes(cachedModel) && cachedModel) ||
+        (listRes.models.includes(configuredModel) && configuredModel) ||
+        listRes.models[0] ||
+        configuredModel;
+
+      return jsonResponse({
+        hasApiKey: true,
+        reachable: true,
+        httpStatus: 200,
+        activeModel,
+        cachedModel,
+        usableModels: listRes.models.slice(0, 12),
+        message: "اتصال به Google Gemini برقرار است و مدل‌های استاندارد Flash/Pro شناسایی شدند.",
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // Members Endpoints (Auth + Permissions Enforced)
+    // ------------------------------------------------------------------------
+
     if (pathname === "/api/members" && method === "POST") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای افزودن عضو جدید باید وارد شوید." }, 401);
+      if (auth.user.role !== "admin") {
+        return jsonResponse({ error: "فقط مدیر گروه می‌تواند عضو جدید اضافه کند." }, 403);
+      }
+
       const body = await request.json().catch(() => null);
       const name = String(body?.name || "").trim().slice(0, 40);
-      if (!name) {
-        return jsonResponse({ error: "نام عضو الزامی است." }, 400);
-      }
+      if (!name) return jsonResponse({ error: "نام عضو الزامی است." }, 400);
       const cardNumber = normalizeCardNumber(body?.cardNumber || "");
       if (cardNumber && cardNumber.length !== 16) {
         return jsonResponse({ error: "شماره کارت باید دقیقاً ۱۶ رقم باشد." }, 400);
@@ -448,33 +1060,41 @@ async function handleApi(request, env, url) {
         return jsonResponse({ error: "فرمت یا حجم تصویر پروفایل نامعتبر است." }, 400);
       }
 
-      const state = await loadState(env);
-      const color = MEMBER_COLORS[state.members.length % MEMBER_COLORS.length];
       const member = {
         id: generateId("m"),
         name,
         cardNumber,
         avatar,
-        color,
+        color: MEMBER_COLORS[state.members.length % MEMBER_COLORS.length],
+        linkedUserId: "",
         createdAt: new Date().toISOString(),
       };
       state.members.push(member);
+      addActivity(state, {
+        action: "member_add",
+        actorUser: auth.user,
+        summary: `عضو جدید «${member.name}» اضافه شد.`,
+        targetId: member.id,
+      });
       await saveState(env, state);
-      logEvent("info", "member added", { memberId: member.id });
-      return jsonResponse({ member, state: buildPublicPayload(state, env) }, 201);
+      return jsonResponse({ member, state: buildPublicPayload(state, env, auth.user) }, 201);
     }
 
-    // PUT /api/members/:id — Update member
     const memberMatch = pathname.match(/^\/api\/members\/([a-zA-Z0-9_-]+)$/);
     if (memberMatch && method === "PUT") {
       const memberId = memberMatch[1];
-      const body = await request.json().catch(() => null);
       const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای ویرایش پروفایل باید وارد شوید." }, 401);
+
       const member = state.members.find((m) => m.id === memberId);
-      if (!member) {
-        return jsonResponse({ error: "عضو مورد نظر پیدا نشد." }, 404);
+      if (!member) return jsonResponse({ error: "عضو مورد نظر پیدا نشد." }, 404);
+
+      if (auth.user.role !== "admin" && auth.user.memberId !== memberId) {
+        return jsonResponse({ error: "شما فقط اجازه ویرایش پروفایل خودتان را دارید." }, 403);
       }
 
+      const body = await request.json().catch(() => null);
       if (body?.name !== undefined) {
         const name = String(body.name).trim().slice(0, 40);
         if (!name) return jsonResponse({ error: "نام عضو نمی‌تواند خالی باشد." }, 400);
@@ -495,22 +1115,30 @@ async function handleApi(request, env, url) {
         member.avatar = avatar;
       }
 
+      addActivity(state, {
+        action: "member_edit",
+        actorUser: auth.user,
+        summary: `پروفایل «${member.name}» ویرایش شد.`,
+        targetId: member.id,
+      });
       await saveState(env, state);
-      logEvent("info", "member updated", { memberId });
-      return jsonResponse({ member, state: buildPublicPayload(state, env) });
+      return jsonResponse({ member, state: buildPublicPayload(state, env, auth.user) });
     }
 
-    // DELETE /api/members/:id — Delete member (only if settled and >= 2 remain)
     if (memberMatch && method === "DELETE") {
       const memberId = memberMatch[1];
       const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای حذف عضو باید وارد شوید." }, 401);
+      if (auth.user.role !== "admin") {
+        return jsonResponse({ error: "فقط مدیر گروه می‌تواند عضوی را حذف کند." }, 403);
+      }
+
       if (state.members.length <= 2) {
         return jsonResponse({ error: "حداقل ۲ عضو باید در گروه باقی بماند." }, 400);
       }
       const idx = state.members.findIndex((m) => m.id === memberId);
-      if (idx === -1) {
-        return jsonResponse({ error: "عضو مورد نظر پیدا نشد." }, 404);
-      }
+      if (idx === -1) return jsonResponse({ error: "عضو مورد نظر پیدا نشد." }, 404);
       const accounting = computeAccounting(state);
       if (Math.abs(accounting.balances[memberId] || 0) > 1) {
         return jsonResponse(
@@ -519,17 +1147,27 @@ async function handleApi(request, env, url) {
         );
       }
 
-      state.members.splice(idx, 1);
+      const [removed] = state.members.splice(idx, 1);
+      addActivity(state, {
+        action: "member_delete",
+        actorUser: auth.user,
+        summary: `عضو «${removed.name}» حذف شد.`,
+        targetId: removed.id,
+      });
       await saveState(env, state);
-      logEvent("info", "member deleted", { memberId });
-      return jsonResponse({ ok: true, state: buildPublicPayload(state, env) });
+      return jsonResponse({ ok: true, state: buildPublicPayload(state, env, auth.user) });
     }
 
-    // POST /api/expenses — Add new Dong expense
-    if (pathname === "/api/expenses" && method === "POST") {
-      const body = await request.json().catch(() => null);
-      const state = await loadState(env);
+    // ------------------------------------------------------------------------
+    // Expenses Endpoints (Pending Approval + Anti-Delete Permissions)
+    // ------------------------------------------------------------------------
 
+    if (pathname === "/api/expenses" && method === "POST") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای ثبت دنگ باید وارد حساب کاربری شوید." }, 401);
+
+      const body = await request.json().catch(() => null);
       const payerId = String(body?.payerId || "");
       if (!state.members.some((m) => m.id === payerId)) {
         return jsonResponse({ error: "پرداخت‌کننده نامعتبر است." }, 400);
@@ -549,6 +1187,7 @@ async function handleApi(request, env, url) {
       }
 
       const reason = String(body?.reason || "متفرقه").trim().slice(0, 80) || "متفرقه";
+      const payer = state.members.find((m) => m.id === payerId);
 
       const expense = {
         id: generateId("exp"),
@@ -556,34 +1195,139 @@ async function handleApi(request, env, url) {
         amount,
         splitAmong: uniqueSplit,
         reason,
+        status: "pending",
+        createdByUserId: auth.user.id,
+        createdByName: auth.user.displayName,
+        approvedByUserId: "",
+        approvedByName: "",
         createdAt: new Date().toISOString(),
       };
       state.expenses.unshift(expense);
+      addActivity(state, {
+        action: "expense_create",
+        actorUser: auth.user,
+        summary: `دنگ «${reason}» به مبلغ ${amount.toLocaleString("en-US")} تومان (پرداخت: ${payer?.name || "؟"}) ثبت شد و در انتظار تأیید است.`,
+        targetId: expense.id,
+      });
       await saveState(env, state);
-      logEvent("info", "expense added", { expenseId: expense.id, amount, splitCount: uniqueSplit.length });
-      return jsonResponse({ expense, state: buildPublicPayload(state, env) }, 201);
+      logEvent("info", "expense added (pending)", { expenseId: expense.id, amount, by: auth.user.id });
+      return jsonResponse({ expense, state: buildPublicPayload(state, env, auth.user) }, 201);
     }
 
-    // DELETE /api/expenses/:id
+    const expApproveMatch = pathname.match(/^\/api\/expenses\/([a-zA-Z0-9_-]+)\/approve$/);
+    if (expApproveMatch && method === "POST") {
+      const expId = expApproveMatch[1];
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای تأیید دنگ باید وارد شوید." }, 401);
+
+      const exp = state.expenses.find((e) => e.id === expId);
+      if (!exp) return jsonResponse({ error: "دنگ مورد نظر پیدا نشد." }, 404);
+      if (exp.status !== "pending") {
+        return jsonResponse({ error: "این دنگ قبلاً بررسی شده است." }, 400);
+      }
+      if (exp.createdByUserId === auth.user.id && auth.user.role !== "admin") {
+        return jsonResponse(
+          { error: "شما نمی‌توانید دنگ ثبت‌شده توسط خودتان را تأیید کنید. یک عضو دیگر یا مدیر باید آن را تأیید کند." },
+          403
+        );
+      }
+
+      exp.status = "approved";
+      exp.approvedByUserId = auth.user.id;
+      exp.approvedByName = auth.user.displayName;
+      exp.approvedAt = new Date().toISOString();
+      addActivity(state, {
+        action: "expense_approve",
+        actorUser: auth.user,
+        summary: `دنگ «${exp.reason}» (${parseCleanNumber(exp.amount).toLocaleString("en-US")} تومان) تأیید و به حساب‌ها اضافه شد.`,
+        targetId: exp.id,
+      });
+      await saveState(env, state);
+      return jsonResponse({ ok: true, expense: exp, state: buildPublicPayload(state, env, auth.user) });
+    }
+
+    const expRejectMatch = pathname.match(/^\/api\/expenses\/([a-zA-Z0-9_-]+)\/reject$/);
+    if (expRejectMatch && method === "POST") {
+      const expId = expRejectMatch[1];
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای رد دنگ باید وارد شوید." }, 401);
+
+      const exp = state.expenses.find((e) => e.id === expId);
+      if (!exp) return jsonResponse({ error: "دنگ مورد نظر پیدا نشد." }, 404);
+      if (exp.status !== "pending") {
+        return jsonResponse({ error: "فقط دنگ‌های در انتظار تأیید را می‌توان رد کرد." }, 400);
+      }
+      if (exp.createdByUserId === auth.user.id && auth.user.role !== "admin") {
+        return jsonResponse(
+          { error: "برای حذف دنگ در انتظار خودتان از دکمه حذف استفاده کنید." },
+          403
+        );
+      }
+
+      exp.status = "rejected";
+      exp.rejectedByUserId = auth.user.id;
+      exp.rejectedByName = auth.user.displayName;
+      exp.rejectedAt = new Date().toISOString();
+      addActivity(state, {
+        action: "expense_reject",
+        actorUser: auth.user,
+        summary: `دنگ «${exp.reason}» (${parseCleanNumber(exp.amount).toLocaleString("en-US")} تومان) رد شد.`,
+        targetId: exp.id,
+      });
+      await saveState(env, state);
+      return jsonResponse({ ok: true, expense: exp, state: buildPublicPayload(state, env, auth.user) });
+    }
+
     const expMatch = pathname.match(/^\/api\/expenses\/([a-zA-Z0-9_-]+)$/);
     if (expMatch && method === "DELETE") {
       const expId = expMatch[1];
       const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای حذف دنگ باید وارد شوید." }, 401);
+
       const idx = state.expenses.findIndex((e) => e.id === expId);
-      if (idx === -1) {
-        return jsonResponse({ error: "هزینه مورد نظر پیدا نشد." }, 404);
+      if (idx === -1) return jsonResponse({ error: "هزینه مورد نظر پیدا نشد." }, 404);
+      const exp = state.expenses[idx];
+
+      if (exp.status === "pending") {
+        if (exp.createdByUserId !== auth.user.id && auth.user.role !== "admin") {
+          return jsonResponse(
+            { error: "دنگ در انتظار تأیید فقط توسط ثبت‌کننده یا مدیر قابل حذف است." },
+            403
+          );
+        }
+      } else {
+        if (auth.user.role !== "admin") {
+          return jsonResponse(
+            { error: "دنگ تأییدشده قفل است و فقط توسط مدیر گروه قابل حذف است." },
+            403
+          );
+        }
       }
+
       state.expenses.splice(idx, 1);
+      addActivity(state, {
+        action: "expense_delete",
+        actorUser: auth.user,
+        summary: `دنگ «${exp.reason}» (${parseCleanNumber(exp.amount).toLocaleString("en-US")} تومان) حذف شد.`,
+        targetId: exp.id,
+      });
       await saveState(env, state);
-      logEvent("info", "expense deleted", { expId });
-      return jsonResponse({ ok: true, state: buildPublicPayload(state, env) });
+      return jsonResponse({ ok: true, state: buildPublicPayload(state, env, auth.user) });
     }
 
-    // POST /api/verify-receipt — AI Receipt Verification + Auto-Zero Debt
-    if (pathname === "/api/verify-receipt" && method === "POST") {
-      const body = await request.json().catch(() => null);
-      const state = await loadState(env);
+    // ------------------------------------------------------------------------
+    // AI Receipt Verification: POST /api/verify-receipt
+    // ------------------------------------------------------------------------
 
+    if (pathname === "/api/verify-receipt" && method === "POST") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ verified: false, error: "برای ارسال رسید باید وارد شوید." }, 401);
+
+      const body = await request.json().catch(() => null);
       const fromId = String(body?.fromId || "");
       const toId = String(body?.toId || "");
       const expectedAmount = parseCleanNumber(body?.expectedAmount);
@@ -594,8 +1338,25 @@ async function handleApi(request, env, url) {
       if (!fromMember || !toMember || fromId === toId) {
         return jsonResponse({ verified: false, error: "اطلاعات بدهکار یا طلبکار نامعتبر است." }, 400);
       }
+      if (
+        auth.user.role !== "admin" &&
+        auth.user.memberId !== fromId &&
+        auth.user.memberId !== toId
+      ) {
+        return jsonResponse({ verified: false, error: "شما طرف این تراکنش نیستید." }, 403);
+      }
       if (expectedAmount <= 0) {
         return jsonResponse({ verified: false, error: "مبلغ تسویه نامعتبر است." }, 400);
+      }
+
+      if (!env || !env.GEMINI_API_KEY) {
+        return jsonResponse({
+          verified: false,
+          aiEnabled: false,
+          mode: "manual_fallback",
+          code: "GEMINI_KEY_MISSING",
+          message: "کلید GEMINI_API_KEY در تنظیمات Cloudflare Workers اضافه نشده است.",
+        });
       }
 
       const rawDataUrl = String(body?.imageBase64 || "");
@@ -605,17 +1366,6 @@ async function handleApi(request, env, url) {
         body.receiptThumb.length <= MAX_AVATAR_BYTES
           ? body.receiptThumb
           : "";
-
-      // If GEMINI_API_KEY is not configured, signal clean manual fallback mode
-      if (!env || !env.GEMINI_API_KEY) {
-        return jsonResponse({
-          verified: false,
-          aiEnabled: false,
-          mode: "manual_fallback",
-          message:
-            "کلید هوش مصنوعی (GEMINI_API_KEY) روی سرور تنظیم نشده است. می‌توانید از گزینه «تأیید دستی گیرنده» استفاده کنید.",
-        });
-      }
 
       if (!rawDataUrl || rawDataUrl.length > MAX_RECEIPT_B64_CHARS) {
         return jsonResponse(
@@ -632,7 +1382,6 @@ async function handleApi(request, env, url) {
         cleanBase64 = dataUrlMatch[2];
       }
 
-      // Compute image hash to block identical duplicate screenshot uploads
       const imageHash = await sha256Hex(cleanBase64);
       const dupHash = state.usedReceiptRefs.find((r) => r.hash === imageHash);
       if (dupHash) {
@@ -640,15 +1389,16 @@ async function handleApi(request, env, url) {
           {
             verified: false,
             duplicate: true,
+            code: "DUPLICATE_RECEIPT_IMAGE",
             message: "این تصویر رسید قبلاً ثبت و استفاده شده است و امکان ثبت مجدد ندارد.",
           },
           409
         );
       }
 
-      let aiRaw;
+      let aiResponse;
       try {
-        aiRaw = await verifyReceiptWithGemini(env.GEMINI_API_KEY, {
+        aiResponse = await verifyReceiptWithGemini(env, {
           imageBase64: cleanBase64,
           mimeType,
           expectedAmount,
@@ -658,29 +1408,25 @@ async function handleApi(request, env, url) {
         return jsonResponse(
           {
             verified: false,
-            error: "خطا در ارتباط با سرویس هوش مصنوعی Gemini. لطفاً دوباره تلاش کنید یا از تأیید دستی استفاده کنید.",
+            code: err.code || "GEMINI_ERROR",
+            message: err.message || "خطا در ارتباط با سرویس Google Gemini.",
             canManualFallback: true,
           },
-          502
+          err.httpStatus === 429 ? 429 : 502
         );
       }
 
-      const evalResult = evaluateGeminiResult(aiRaw, expectedAmount, toMember);
+      const evalResult = evaluateGeminiResult(aiResponse.parsed, expectedAmount, toMember);
       if (!evalResult.ok) {
-        logEvent("info", "receipt rejected by AI", {
-          fromId,
-          toId,
-          expectedAmount,
-          reason: evalResult.message,
-        });
         return jsonResponse({
           verified: false,
+          code: "RECEIPT_MISMATCH",
+          modelUsed: aiResponse.modelUsed,
           message: evalResult.message,
-          aiDetails: aiRaw,
+          aiDetails: aiResponse.parsed,
         });
       }
 
-      // Check duplicate reference number in KV
       if (evalResult.referenceNumber && evalResult.referenceNumber.length >= 4) {
         const dupRef = state.usedReceiptRefs.find(
           (r) => r.ref && r.ref === evalResult.referenceNumber
@@ -690,6 +1436,7 @@ async function handleApi(request, env, url) {
             {
               verified: false,
               duplicate: true,
+              code: "DUPLICATE_RECEIPT_REF",
               message: `این رسید (شماره پیگیری ${evalResult.referenceNumber}) قبلاً در سیستم ثبت شده است.`,
             },
             409
@@ -697,7 +1444,6 @@ async function handleApi(request, env, url) {
         }
       }
 
-      // Verified! Auto-zero the debt by recording the settlement in KV
       const settlement = {
         id: generateId("stl"),
         fromId,
@@ -708,6 +1454,9 @@ async function handleApi(request, env, url) {
         bankName: evalResult.bankName || "",
         method: "ai_verified",
         verifiedByAi: true,
+        modelUsed: aiResponse.modelUsed,
+        confirmedByUserId: auth.user.id,
+        confirmedByName: auth.user.displayName,
         receiptThumb,
         note: evalResult.reasonFa,
         createdAt: new Date().toISOString(),
@@ -720,18 +1469,17 @@ async function handleApi(request, env, url) {
         settlementId: settlement.id,
         createdAt: settlement.createdAt,
       });
-
-      await saveState(env, state);
-      logEvent("info", "receipt verified and debt auto-zeroed", {
-        settlementId: settlement.id,
-        fromId,
-        toId,
-        amount: expectedAmount,
-        ref: settlement.referenceNumber,
+      addActivity(state, {
+        action: "settlement_ai",
+        actorUser: auth.user,
+        summary: `تسویه ${fromMember.name} به ${toMember.name} (${expectedAmount.toLocaleString("en-US")} تومان) با هوش مصنوعی (${aiResponse.modelUsed}) تأیید شد.`,
+        targetId: settlement.id,
       });
+      await saveState(env, state);
 
       return jsonResponse({
         verified: true,
+        modelUsed: aiResponse.modelUsed,
         message: evalResult.reasonFa,
         settlement,
         aiDetails: {
@@ -739,15 +1487,20 @@ async function handleApi(request, env, url) {
           bankName: evalResult.bankName,
           detectedAmountToman: evalResult.detectedAmountToman,
         },
-        state: buildPublicPayload(state, env),
+        state: buildPublicPayload(state, env, auth.user),
       });
     }
 
-    // POST /api/settle — Manual recipient confirmation / cash settlement
-    if (pathname === "/api/settle" && method === "POST") {
-      const body = await request.json().catch(() => null);
-      const state = await loadState(env);
+    // ------------------------------------------------------------------------
+    // Manual Settlement Confirmation (Recipient or Admin ONLY)
+    // ------------------------------------------------------------------------
 
+    if (pathname === "/api/settle" && method === "POST") {
+      const state = await loadState(env);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای تأیید تسویه باید وارد شوید." }, 401);
+
+      const body = await request.json().catch(() => null);
       const fromId = String(body?.fromId || "");
       const toId = String(body?.toId || "");
       const amount = parseCleanNumber(body?.amount);
@@ -760,12 +1513,16 @@ async function handleApi(request, env, url) {
           ? body.receiptThumb
           : "";
 
-      if (
-        !state.members.some((m) => m.id === fromId) ||
-        !state.members.some((m) => m.id === toId) ||
-        fromId === toId
-      ) {
+      const fromMember = state.members.find((m) => m.id === fromId);
+      const toMember = state.members.find((m) => m.id === toId);
+      if (!fromMember || !toMember || fromId === toId) {
         return jsonResponse({ error: "اعضای تسویه نامعتبر هستند." }, 400);
+      }
+      if (auth.user.role !== "admin" && auth.user.memberId !== toId) {
+        return jsonResponse(
+          { error: `فقط گیرنده (${toMember.name}) یا مدیر گروه می‌تواند دریافت پول را دستی تأیید کند.` },
+          403
+        );
       }
       if (amount <= 0) {
         return jsonResponse({ error: "مبلغ تسویه نامعتبر است." }, 400);
@@ -781,36 +1538,46 @@ async function handleApi(request, env, url) {
         bankName: "",
         method: "manual",
         verifiedByAi: false,
+        confirmedByUserId: auth.user.id,
+        confirmedByName: auth.user.displayName,
         receiptThumb,
         note,
         createdAt: new Date().toISOString(),
       };
 
       state.settlements.unshift(settlement);
-      await saveState(env, state);
-      logEvent("info", "manual settlement recorded", {
-        settlementId: settlement.id,
-        fromId,
-        toId,
-        amount,
+      addActivity(state, {
+        action: "settlement_manual",
+        actorUser: auth.user,
+        summary: `تسویه ${fromMember.name} به ${toMember.name} (${amount.toLocaleString("en-US")} تومان) به صورت دستی تأیید شد.`,
+        targetId: settlement.id,
       });
-      return jsonResponse({ ok: true, settlement, state: buildPublicPayload(state, env) }, 201);
+      await saveState(env, state);
+      return jsonResponse({ ok: true, settlement, state: buildPublicPayload(state, env, auth.user) }, 201);
     }
 
-    // DELETE /api/settlements/:id — Undo settlement
     const stlMatch = pathname.match(/^\/api\/settlements\/([a-zA-Z0-9_-]+)$/);
     if (stlMatch && method === "DELETE") {
       const stlId = stlMatch[1];
       const state = await loadState(env);
-      const idx = state.settlements.findIndex((s) => s.id === stlId);
-      if (idx === -1) {
-        return jsonResponse({ error: "تسویه مورد نظر پیدا نشد." }, 404);
+      const auth = await getSessionAuth(request, env, state);
+      if (!auth) return jsonResponse({ error: "برای لغو تسویه باید وارد شوید." }, 401);
+      if (auth.user.role !== "admin") {
+        return jsonResponse({ error: "فقط مدیر گروه می‌تواند یک تسویه ثبت‌شده را لغو کند." }, 403);
       }
-      state.settlements.splice(idx, 1);
+
+      const idx = state.settlements.findIndex((s) => s.id === stlId);
+      if (idx === -1) return jsonResponse({ error: "تسویه مورد نظر پیدا نشد." }, 404);
+      const [removed] = state.settlements.splice(idx, 1);
       state.usedReceiptRefs = state.usedReceiptRefs.filter((r) => r.settlementId !== stlId);
+      addActivity(state, {
+        action: "settlement_delete",
+        actorUser: auth.user,
+        summary: `تسویه ${parseCleanNumber(removed.amount).toLocaleString("en-US")} تومانی (${removed.trackingCode || ""}) لغو شد.`,
+        targetId: removed.id,
+      });
       await saveState(env, state);
-      logEvent("info", "settlement deleted", { stlId });
-      return jsonResponse({ ok: true, state: buildPublicPayload(state, env) });
+      return jsonResponse({ ok: true, state: buildPublicPayload(state, env, auth.user) });
     }
 
     return jsonResponse({ error: "مسیر API یافت نشد." }, 404);
@@ -2110,6 +2877,145 @@ function renderHtml() {
       background: var(--border);
       margin: 2px 0;
     }
+
+    .auth-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 16px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+
+    .auth-user {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .auth-role {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(99, 102, 241, 0.18);
+      color: #c7d2fe;
+      border: 1px solid rgba(99, 102, 241, 0.35);
+    }
+
+    .auth-role.admin {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fde68a;
+      border-color: rgba(245, 158, 11, 0.4);
+    }
+
+    .tag-pending {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.16);
+      color: #fde68a;
+      border: 1px solid rgba(245, 158, 11, 0.38);
+    }
+
+    .tag-rejected {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(244, 63, 94, 0.14);
+      color: #fda4af;
+      border: 1px solid rgba(244, 63, 94, 0.32);
+    }
+
+    .lock-badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--text-dim);
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .pending-card {
+      padding: 13px 14px;
+      border-radius: 15px;
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .pending-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .btn-approve {
+      height: 36px;
+      border-radius: 11px;
+      background: rgba(16, 185, 129, 0.22);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      color: #a7f3d0;
+      font-size: 12.5px;
+      font-weight: 800;
+    }
+
+    .btn-reject {
+      height: 36px;
+      border-radius: 11px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.38);
+      color: #fda4af;
+      font-size: 12.5px;
+      font-weight: 800;
+    }
+
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: rgba(9, 13, 22, 0.85);
+      border: 1px solid var(--border);
+    }
+
+    .auth-tab-btn {
+      height: 36px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--text-muted);
+    }
+
+    .auth-tab-btn.active {
+      background: rgba(16, 185, 129, 0.22);
+      color: #a7f3d0;
+    }
+
+    .activity-item {
+      padding: 9px 12px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .activity-meta {
+      font-size: 10.5px;
+      color: var(--text-dim);
+      margin-top: 2px;
+    }
   </style>
 </head>
 <body>
@@ -2152,6 +3058,9 @@ function renderHtml() {
         </button>
       </div>
     </header>
+
+    <!-- Auth Status Bar -->
+    <div class="auth-bar" id="authBar" aria-label="وضعیت حساب کاربری"></div>
 
     <!-- Hero Summary -->
     <section class="hero-card" aria-label="خلاصه هزینه‌های گروه">
@@ -2215,6 +3124,15 @@ function renderHtml() {
           <span class="badge-count num" id="debtsCountBadge">۰</span>
         </h2>
         <button type="button" class="text-btn" id="copyReportBtn2">📋 کپی گزارش گروهی</button>
+      </div>
+      <div id="pendingSection" style="display:none;margin-bottom:14px">
+        <div class="section-head" style="margin-top:2px">
+          <h2 class="section-title">
+            ⏳ در انتظار تأیید
+            <span class="badge-count num" id="pendingCountBadge">۰</span>
+          </h2>
+        </div>
+        <div class="debt-list" id="pendingList"></div>
       </div>
       <div class="debt-list" id="debtsList"></div>
     </section>
@@ -2311,6 +3229,14 @@ function renderHtml() {
         </h2>
       </div>
       <div class="history-list" id="historyList"></div>
+      <div class="divider" style="margin:20px 0 12px"></div>
+      <div class="section-head" style="margin-top:0">
+        <h2 class="section-title">
+          تاریخچه تغییرات
+          <span class="badge-count num" id="activityCountBadge">۰</span>
+        </h2>
+      </div>
+      <div class="history-list" id="activityLogList"></div>
     </section>
   </main>
 
@@ -2391,6 +3317,71 @@ function renderHtml() {
     </div>
   </dialog>
 
+  <!-- Dialog 4: Login / Register Sheet -->
+  <dialog class="sheet" id="authDialog" closedby="any" aria-labelledby="authDialogTitle">
+    <div class="sheet-inner">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <h1 class="sheet-title" id="authDialogTitle">ورود به حساب کاربری</h1>
+        <button type="button" class="sheet-close" data-close-dialog="authDialog" aria-label="بستن">✕</button>
+      </div>
+      <form class="sheet-body" id="authForm" novalidate>
+        <div class="auth-tabs" role="tablist">
+          <button type="button" class="auth-tab-btn active" id="authTabLogin" role="tab" aria-selected="true">ورود</button>
+          <button type="button" class="auth-tab-btn" id="authTabRegister" role="tab" aria-selected="false">ساخت حساب جدید</button>
+        </div>
+
+        <div id="authFirstAdminNote" class="status-banner info" style="display:none">
+          اولین حساب کاربری که ساخته شود به صورت خودکار به عنوان <strong>مدیر گروه (Admin)</strong> ثبت می‌شود.
+        </div>
+
+        <div>
+          <label class="field-label" for="authUsernameInput">نام کاربری</label>
+          <input type="text" id="authUsernameInput" class="input-box ltr" placeholder="مثلاً ali یا ahura" autocomplete="username" maxlength="32" required />
+        </div>
+
+        <div id="authDisplayNameWrap" style="display:none">
+          <label class="field-label" for="authDisplayNameInput">نام نمایشی</label>
+          <input type="text" id="authDisplayNameInput" class="input-box" placeholder="مثلاً علی رضایی" maxlength="40" />
+        </div>
+
+        <div>
+          <label class="field-label" for="authPasswordInput">رمز عبور (حداقل ۴ کاراکتر)</label>
+          <input type="password" id="authPasswordInput" class="input-box ltr" placeholder="••••••" autocomplete="current-password" required />
+        </div>
+
+        <div id="authRegisterExtras" style="display:none;flex-direction:column;gap:14px">
+          <div>
+            <label class="field-label" for="authClaimMemberSelect">اتصال به پروفایل قبلی (اختیاری)</label>
+            <select id="authClaimMemberSelect" class="input-box">
+              <option value="">ساخت پروفایل جدید</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="authCardInput">شماره کارت ۱۶ رقمی (اختیاری)</label>
+            <input type="text" inputmode="numeric" id="authCardInput" class="input-box num ltr" placeholder="6037-9911-2233-4455" maxlength="19" />
+          </div>
+        </div>
+
+        <div id="authErrorBox" class="status-banner error" style="display:none"></div>
+
+        <button type="submit" class="btn-primary" id="authSubmitBtn" style="width:100%">ورود به حساب</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Dialog 5: Admin Gemini Connection Diagnostics -->
+  <dialog class="sheet" id="geminiDiagDialog" closedby="any" aria-labelledby="geminiDiagTitle">
+    <div class="sheet-inner">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <h1 class="sheet-title" id="geminiDiagTitle">تست اتصال Google Gemini</h1>
+        <button type="button" class="sheet-close" data-close-dialog="geminiDiagDialog" aria-label="بستن">✕</button>
+      </div>
+      <div class="sheet-body" id="geminiDiagBody"></div>
+    </div>
+  </dialog>
+
   <script>
     (function () {
       "use strict";
@@ -2434,16 +3425,24 @@ function renderHtml() {
         "504172": "بانک رسالت",
       };
 
+      const SESSION_STORAGE_KEY = "dong_auth_token";
+      let authMode = "login"; // "login" | "register"
+
       let appState = {
         members: [],
         expenses: [],
         settlements: [],
+        activityLog: [],
         balances: {},
         paidTotals: {},
         shareTotals: {},
         debts: [],
         totalSpent: 0,
+        pendingCount: 0,
+        currentUser: null,
+        hasAnyUser: false,
         aiEnabled: false,
+        geminiModel: "gemini-2.5-flash",
       };
 
       let selectedPayerId = "";
@@ -2837,18 +3836,51 @@ function renderHtml() {
         label.textContent = text;
       }
 
+      function getStoredToken() {
+        try {
+          return localStorage.getItem(SESSION_STORAGE_KEY) || "";
+        } catch {
+          return "";
+        }
+      }
+
+      function setStoredToken(token) {
+        try {
+          if (token) localStorage.setItem(SESSION_STORAGE_KEY, token);
+          else localStorage.removeItem(SESSION_STORAGE_KEY);
+        } catch {}
+      }
+
+      function requireLoginClient(msg) {
+        if (appState.currentUser) return true;
+        showToast(msg || "ابتدا وارد حساب کاربری خود شوید.", true);
+        openAuthModal(appState.hasAnyUser ? "login" : "register");
+        return false;
+      }
+
       async function apiFetch(path, options = {}) {
         setSyncStatus(true, "در حال همگام‌سازی...");
         try {
+          const token = getStoredToken();
+          const headers = {
+            "Content-Type": "application/json",
+            ...(options.headers || {}),
+          };
+          if (token && !headers.Authorization) {
+            headers.Authorization = "Bearer " + token;
+          }
           const res = await fetch(path, {
+            credentials: "same-origin",
             ...options,
-            headers: {
-              "Content-Type": "application/json",
-              ...(options.headers || {}),
-            },
+            headers,
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
+            if (res.status === 401 && !path.startsWith("/api/auth/")) {
+              setStoredToken("");
+              appState.currentUser = null;
+              renderAuthBar();
+            }
             const msg = data.error || data.message || "خطا در ارتباط با سرور";
             const err = new Error(msg);
             err.data = data;
@@ -2900,6 +3932,232 @@ function renderHtml() {
       // Renderers
       // ======================================================================
 
+      function renderAuthBar() {
+        const bar = $("authBar");
+        if (!bar) return;
+        const user = appState.currentUser;
+        if (user) {
+          const member = getMember(user.memberId);
+          const roleClass = user.role === "admin" ? "admin" : "";
+          const roleText = user.role === "admin" ? "مدیر" : "عضو";
+          const diagBtn =
+            user.role === "admin"
+              ? '<button type="button" class="text-btn" id="geminiDiagBtn" style="font-size:11.5px;padding:5px 9px">🔍 تست Gemini</button>'
+              : "";
+          bar.innerHTML =
+            '<div class="auth-user">' +
+              renderAvatarHtml(member || { name: user.displayName, color: "#10b981" }, "sm") +
+              '<div style="min-width:0">' +
+                '<div style="font-size:13px;font-weight:800;display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                  escapeHtml(user.displayName) +
+                  ' <span class="auth-role ' + roleClass + '">' + roleText + "</span>" +
+                "</div>" +
+                '<div style="font-size:11px;color:var(--text-dim)" class="ltr">@' + escapeHtml(user.username) + "</div>" +
+              "</div>" +
+            "</div>" +
+            '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">' +
+              diagBtn +
+              '<button type="button" class="btn-danger" id="logoutBtn" style="padding:5px 10px;font-size:11.5px">خروج</button>' +
+            "</div>";
+
+          if ($("geminiDiagBtn")) {
+            $("geminiDiagBtn").addEventListener("click", runGeminiDiagnostic);
+          }
+          $("logoutBtn").addEventListener("click", logoutUser);
+        } else {
+          bar.innerHTML =
+            '<div style="font-size:12.5px;color:var(--text-muted)">حالت مشاهده (فقط خواندنی) — برای ثبت و تأیید وارد شوید</div>' +
+            '<button type="button" class="btn-primary" id="openAuthBtn" style="height:34px;padding:0 13px;font-size:12.5px;border-radius:11px">ورود / عضویت</button>';
+          $("openAuthBtn").addEventListener("click", () =>
+            openAuthModal(appState.hasAnyUser ? "login" : "register")
+          );
+        }
+      }
+
+      function setAuthMode(mode) {
+        authMode = mode === "register" ? "register" : "login";
+        const isReg = authMode === "register";
+        $("authTabLogin").classList.toggle("active", !isReg);
+        $("authTabLogin").setAttribute("aria-selected", !isReg ? "true" : "false");
+        $("authTabRegister").classList.toggle("active", isReg);
+        $("authTabRegister").setAttribute("aria-selected", isReg ? "true" : "false");
+        $("authDialogTitle").textContent = isReg ? "ساخت حساب کاربری جدید" : "ورود به حساب کاربری";
+        $("authDisplayNameWrap").style.display = isReg ? "block" : "none";
+        $("authRegisterExtras").style.display = isReg ? "flex" : "none";
+        $("authPasswordInput").setAttribute("autocomplete", isReg ? "new-password" : "current-password");
+        $("authSubmitBtn").textContent = isReg ? "ساخت حساب و ورود" : "ورود به حساب";
+        $("authFirstAdminNote").style.display = isReg && !appState.hasAnyUser ? "block" : "none";
+        $("authErrorBox").style.display = "none";
+
+        if (isReg) {
+          const sel = $("authClaimMemberSelect");
+          const unclaimed = appState.members.filter((m) => !m.linkedUserId);
+          sel.innerHTML =
+            '<option value="">ساخت پروفایل جدید</option>' +
+            unclaimed
+              .map((m) => '<option value="' + escapeHtml(m.id) + '">اتصال به پروفایل ' + escapeHtml(m.name) + "</option>")
+              .join("");
+        }
+      }
+
+      function openAuthModal(mode = "login") {
+        setAuthMode(mode);
+        $("authDialog").showModal();
+      }
+
+      async function logoutUser() {
+        try {
+          await apiFetch("/api/auth/logout", { method: "POST" });
+        } catch {}
+        setStoredToken("");
+        appState.currentUser = null;
+        renderAll();
+        showToast("از حساب کاربری خارج شدید.");
+      }
+
+      async function runGeminiDiagnostic() {
+        if (!requireLoginClient()) return;
+        $("geminiDiagBody").innerHTML =
+          '<div style="text-align:center;padding:24px"><span class="spin"></span><div style="margin-top:10px;font-size:13px;color:var(--text-muted)">در حال تست اتصال و شناسایی مدل‌های Gemini...</div></div>';
+        $("geminiDiagDialog").showModal();
+        try {
+          const res = await apiFetch("/api/gemini-status", { method: "GET" });
+          const statusClass = res.reachable ? "info" : "error";
+          const modelsHtml =
+            Array.isArray(res.usableModels) && res.usableModels.length
+              ? '<div class="chip-row">' +
+                res.usableModels.map((m) => '<span class="chip ltr selected">' + escapeHtml(m) + "</span>").join("") +
+                "</div>"
+              : '<div style="font-size:12.5px;color:var(--text-dim)">هیچ مدل استاندارد Flash/Pro شناسایی نشد.</div>';
+          $("geminiDiagBody").innerHTML =
+            '<div class="status-banner ' + statusClass + '">' + escapeHtml(res.message || "") + "</div>" +
+            '<div class="copy-box"><div><div class="copy-box-label">کلید API (GEMINI_API_KEY)</div><div class="copy-box-val">' + (res.hasApiKey ? "✅ تنظیم شده" : "❌ تنظیم نشده") + '</div></div><div class="ltr" style="font-size:12px;font-weight:800">HTTP ' + escapeHtml(res.httpStatus || 0) + "</div></div>" +
+            '<div class="copy-box"><div><div class="copy-box-label">مدل فعال</div><div class="copy-box-val ltr">' + escapeHtml(res.activeModel || "-") + "</div></div></div>" +
+            '<div style="font-size:13px;font-weight:800">مدل‌های استاندارد غیر-Lite قابل استفاده:</div>' +
+            modelsHtml;
+        } catch (err) {
+          $("geminiDiagBody").innerHTML = '<div class="status-banner error">' + escapeHtml(err.message) + "</div>";
+        }
+      }
+
+      function renderPendingExpenses() {
+        const section = $("pendingSection");
+        const list = $("pendingList");
+        const badge = $("pendingCountBadge");
+        if (!section || !list) return;
+
+        const pending = (appState.expenses || []).filter((e) => e.status === "pending");
+        if (pending.length === 0) {
+          section.style.display = "none";
+          return;
+        }
+        section.style.display = "block";
+        if (badge) badge.textContent = toPersianDigits(pending.length);
+
+        const me = appState.currentUser;
+        list.innerHTML = pending
+          .map((e) => {
+            const payer = getMember(e.payerId);
+            const isCreator = me && e.createdByUserId === me.id;
+            const isAdmin = me && me.role === "admin";
+            const canApprove = me && (!isCreator || isAdmin);
+            const canDelete = me && (isCreator || isAdmin);
+
+            let actionsHtml = "";
+            if (canApprove) {
+              actionsHtml =
+                '<div class="pending-actions">' +
+                  '<button type="button" class="btn-approve" data-approve-exp="' + escapeHtml(e.id) + '">✓ تأیید دنگ</button>' +
+                  '<button type="button" class="btn-reject" data-reject-exp="' + escapeHtml(e.id) + '">✕ رد کردن</button>' +
+                "</div>";
+            } else if (!me) {
+              actionsHtml = '<div style="font-size:11.5px;color:var(--text-muted)">برای تأیید یا رد این دنگ وارد حساب شوید.</div>';
+            } else {
+              actionsHtml = '<div style="font-size:11.5px;color:#fde68a">در انتظار تأیید یکی دیگر از اعضا یا مدیر گروه</div>';
+            }
+
+            return (
+              '<div class="pending-card">' +
+                '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">' +
+                  '<div style="min-width:0">' +
+                    '<div style="font-size:14px;font-weight:800">' + escapeHtml(e.reason) + ' <span class="tag-pending">در انتظار تأیید</span></div>' +
+                    '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">پرداخت: <strong>' + escapeHtml(payer?.name || "؟") + "</strong> • ثبت توسط: " + escapeHtml(e.createdByName || "نامشخص") + "</div>" +
+                  "</div>" +
+                  '<div style="text-align:left;white-space:nowrap">' +
+                    '<div class="num" style="font-size:14.5px;font-weight:900;color:#fde68a">' + formatToman(safeInt(e.amount)) + "</div>" +
+                    (canDelete ? '<button type="button" class="delete-mini" data-del-pending="' + escapeHtml(e.id) + '">حذف</button>' : "") +
+                  "</div>" +
+                "</div>" +
+                actionsHtml +
+              "</div>"
+            );
+          })
+          .join("");
+
+        list.querySelectorAll("[data-approve-exp]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            if (!requireLoginClient()) return;
+            try {
+              const res = await apiFetch("/api/expenses/" + encodeURIComponent(btn.getAttribute("data-approve-exp")) + "/approve", { method: "POST" });
+              applyState(res.state);
+              showToast("دنگ تأیید و به حساب‌ها اضافه شد ✅");
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+        });
+
+        list.querySelectorAll("[data-reject-exp]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            if (!requireLoginClient()) return;
+            if (!confirm("این دنگ رد شود؟")) return;
+            try {
+              const res = await apiFetch("/api/expenses/" + encodeURIComponent(btn.getAttribute("data-reject-exp")) + "/reject", { method: "POST" });
+              applyState(res.state);
+              showToast("دنگ رد شد.");
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+        });
+
+        list.querySelectorAll("[data-del-pending]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            if (!requireLoginClient()) return;
+            if (!confirm("این دنگ در انتظار حذف شود؟")) return;
+            try {
+              const res = await apiFetch("/api/expenses/" + encodeURIComponent(btn.getAttribute("data-del-pending")), { method: "DELETE" });
+              applyState(res.state);
+              showToast("دنگ حذف شد.");
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+        });
+      }
+
+      function renderActivityLog() {
+        const list = $("activityLogList");
+        const badge = $("activityCountBadge");
+        if (!list) return;
+        const logs = appState.activityLog || [];
+        if (badge) badge.textContent = toPersianDigits(logs.length);
+        if (logs.length === 0) {
+          list.innerHTML = '<div style="font-size:12.5px;color:var(--text-dim);text-align:center;padding:12px">هنوز فعالیتی ثبت نشده است.</div>';
+          return;
+        }
+        list.innerHTML = logs
+          .slice(0, 40)
+          .map(
+            (a) =>
+              '<div class="activity-item">' +
+                "<div>" + escapeHtml(a.summary) + "</div>" +
+                '<div class="activity-meta">👤 ' + escapeHtml(a.actorName || "سیستم") + " • " + formatRelativeTime(a.createdAt) + "</div>" +
+              "</div>"
+          )
+          .join("");
+      }
+
       function renderAll() {
         animateCounter($("totalSpentDisplay"), currentTotalDisplayed, appState.totalSpent || 0);
         currentTotalDisplayed = appState.totalSpent || 0;
@@ -2914,10 +4172,13 @@ function renderHtml() {
           aiText.textContent = "🛡️ تأیید دستی فعال";
         }
 
+        renderAuthBar();
         renderMembers();
+        renderPendingExpenses();
         renderDebts();
         renderExpenseFormSelectors();
         renderHistory();
+        renderActivityLog();
       }
 
       function renderMembers() {
@@ -3150,6 +4411,9 @@ function renderHtml() {
           return;
         }
 
+        const me = appState.currentUser;
+        const isAdmin = Boolean(me && me.role === "admin");
+
         container.innerHTML = items
           .map((item) => {
             if (item.type === "expense") {
@@ -3159,17 +4423,32 @@ function renderHtml() {
                 .map((id) => getMember(id)?.name)
                 .filter(Boolean)
                 .join("، ");
+              const status = e.status || "approved";
+              let statusBadge = "";
+              if (status === "pending") statusBadge = ' <span class="tag-pending">در انتظار تأیید</span>';
+              else if (status === "rejected") statusBadge = ' <span class="tag-rejected">ردشده</span>';
+              else statusBadge = ' <span class="tag-ai">✓ تأییدشده</span>';
+
+              const isCreator = me && e.createdByUserId === me.id;
+              const canDelete = isAdmin || (status === "pending" && isCreator);
+              const actionHtml = canDelete
+                ? '<button type="button" class="delete-mini" data-del-exp="' + escapeHtml(e.id) + '">حذف</button>'
+                : '<span class="lock-badge" title="فقط مدیر گروه می‌تواند دنگ تأییدشده را حذف کند">🔒 قفل</span>';
+
+              const creatorLine = e.createdByName
+                ? " • ثبت: " + escapeHtml(e.createdByName)
+                : "";
               return (
                 '<div class="history-item">' +
                   renderAvatarHtml(payer, "sm") +
                   '<div class="history-body">' +
-                    '<div class="history-title">' + escapeHtml(e.reason) + "</div>" +
-                    '<div class="history-sub">پرداخت: <strong>' + escapeHtml(payer?.name || "نامشخص") + "</strong> • شریک‌ها: " + escapeHtml(splitNames) + "</div>" +
+                    '<div class="history-title">' + escapeHtml(e.reason) + statusBadge + "</div>" +
+                    '<div class="history-sub">پرداخت: <strong>' + escapeHtml(payer?.name || "نامشخص") + "</strong> • شریک‌ها: " + escapeHtml(splitNames) + creatorLine + "</div>" +
                     '<div class="history-sub" style="font-size:11px;color:var(--text-dim)">' + formatRelativeTime(e.createdAt) + "</div>" +
                   "</div>" +
                   '<div class="history-right">' +
                     '<div class="history-amount num" style="color:#f8fafc">' + formatToman(safeInt(e.amount)) + "</div>" +
-                    '<button type="button" class="delete-mini" data-del-exp="' + escapeHtml(e.id) + '">حذف</button>' +
+                    actionHtml +
                   "</div>" +
                 "</div>"
               );
@@ -3184,6 +4463,9 @@ function renderHtml() {
               const thumb = s.receiptThumb
                 ? '<img src="' + escapeHtml(s.receiptThumb) + '" alt="رسید" style="width:44px;height:44px;border-radius:10px;object-fit:cover;margin-top:6px;border:1px solid var(--border)" />'
                 : "";
+              const stlAction = isAdmin
+                ? '<button type="button" class="delete-mini" data-del-stl="' + escapeHtml(s.id) + '">لغو</button>'
+                : '<span class="lock-badge">🔒 قفل</span>';
               return (
                 '<div class="history-item" style="border-color:rgba(16,185,129,0.25)">' +
                   '<div class="avatar sm" style="background:rgba(16,185,129,0.18);color:#34d399">✓</div>' +
@@ -3195,7 +4477,7 @@ function renderHtml() {
                   "</div>" +
                   '<div class="history-right">' +
                     '<div class="history-amount num" style="color:#34d399">' + formatToman(safeInt(s.amount)) + "</div>" +
-                    '<button type="button" class="delete-mini" data-del-stl="' + escapeHtml(s.id) + '">لغو</button>' +
+                    stlAction +
                   "</div>" +
                 "</div>"
               );
@@ -3205,6 +4487,7 @@ function renderHtml() {
 
         container.querySelectorAll("[data-del-exp]").forEach((btn) => {
           btn.addEventListener("click", async () => {
+            if (!requireLoginClient()) return;
             if (!confirm("این دنگ از تاریخچه حذف شود؟")) return;
             try {
               const res = await apiFetch("/api/expenses/" + encodeURIComponent(btn.getAttribute("data-del-exp")), {
@@ -3220,6 +4503,7 @@ function renderHtml() {
 
         container.querySelectorAll("[data-del-stl]").forEach((btn) => {
           btn.addEventListener("click", async () => {
+            if (!requireLoginClient()) return;
             if (!confirm("این تسویه لغو شود و بدهی برگردد؟")) return;
             try {
               const res = await apiFetch("/api/settlements/" + encodeURIComponent(btn.getAttribute("data-del-stl")), {
@@ -3495,7 +4779,7 @@ function renderHtml() {
           try {
             $("receiptUploadLabel").textContent = "در حال آماده‌سازی تصویر...";
             const [fullImg, thumbImg] = await Promise.all([
-              compressImageFile(file, { maxSize: 1200, squareCrop: false, quality: 0.85, preferWebP: false }),
+              compressImageFile(file, { maxSize: 1280, squareCrop: false, quality: 0.82, preferWebP: false }),
               compressImageFile(file, { maxSize: 150, squareCrop: true, quality: 0.72, preferWebP: true }),
             ]);
             receiptFullBase64 = fullImg;
@@ -3520,6 +4804,7 @@ function renderHtml() {
       }
 
       async function submitAiReceiptVerification() {
+        if (!requireLoginClient("برای ارسال رسید و بررسی هوشمند وارد شوید.")) return;
         if (!activeSettlement || !receiptFullBase64) return;
         const btn = $("verifyAiBtn");
         const fb = $("receiptVerifyFeedback");
@@ -3544,10 +4829,11 @@ function renderHtml() {
             applyState(res.state);
             await closeSheet($("settleDialog"));
             const refStr = res.aiDetails?.referenceNumber ? " (پیگیری: " + res.aiDetails.referenceNumber + ")" : "";
-            triggerCelebration("رسید تأیید و بدهی صفر شد! 🎉", (res.message || "پرداخت با هوش مصنوعی تأیید شد.") + refStr);
+            const modelStr = res.modelUsed ? " [" + res.modelUsed + "]" : "";
+            triggerCelebration("رسید تأیید و بدهی صفر شد! 🎉", (res.message || "پرداخت با هوش مصنوعی تأیید شد.") + refStr + modelStr);
           } else {
             fb.className = "status-banner " + (res.mode === "manual_fallback" ? "warn" : "error");
-            fb.textContent = res.message || "رسید تأیید نشد.";
+            fb.textContent = (res.message || "رسید تأیید نشد.") + (res.code ? " (" + res.code + ")" : "");
             fb.style.display = "block";
           }
         } catch (err) {
@@ -3561,6 +4847,7 @@ function renderHtml() {
       }
 
       async function submitManualSettlement() {
+        if (!requireLoginClient("برای تأیید دستی تسویه وارد شوید.")) return;
         if (!activeSettlement) return;
         const btn = $("manualSettleBtn");
         btn.disabled = true;
@@ -3655,8 +4942,14 @@ function renderHtml() {
           $("expenseAmountInput").focus();
         });
 
-        $("openAddMemberBtn").addEventListener("click", () => openMemberModal(null));
-        $("addMemberInlineBtn").addEventListener("click", () => openMemberModal(null));
+        $("openAddMemberBtn").addEventListener("click", () => {
+          if (!requireLoginClient()) return;
+          openMemberModal(null);
+        });
+        $("addMemberInlineBtn").addEventListener("click", () => {
+          if (!requireLoginClient()) return;
+          openMemberModal(null);
+        });
 
         $("celebrationCloseBtn").addEventListener("click", () => {
           $("celebrationOverlay").classList.remove("show");
@@ -3739,6 +5032,7 @@ function renderHtml() {
         // Submit Expense (always stores Toman in DONG_KV)
         $("expenseForm").addEventListener("submit", async (e) => {
           e.preventDefault();
+          if (!requireLoginClient("برای ثبت دنگ وارد حساب کاربری شوید.")) return;
           const amount = getEnteredAmountToman();
           if (!Number.isFinite(amount) || amount <= 0) {
             showToast("لطفاً مبلغ معتبر وارد کنید.", true);
@@ -3822,6 +5116,7 @@ function renderHtml() {
         // Save Member (Add / Edit)
         $("memberForm").addEventListener("submit", async (e) => {
           e.preventDefault();
+          if (!requireLoginClient("برای ویرایش یا افزودن عضو وارد شوید.")) return;
           const editId = $("memberEditId").value;
           const name = $("memberNameInput").value.trim();
           const cardNumber = toEnglishDigits($("memberCardInput").value).replace(/\\D/g, "");
@@ -3861,6 +5156,7 @@ function renderHtml() {
 
         // Delete Member
         $("deleteMemberBtn").addEventListener("click", async () => {
+          if (!requireLoginClient()) return;
           const editId = $("memberEditId").value;
           if (!editId) return;
           if (!confirm("آیا از حذف این عضو مطمئن هستید؟")) return;
@@ -3873,6 +5169,67 @@ function renderHtml() {
             showToast("عضو حذف شد.");
           } catch (err) {
             showToast(err.message, true);
+          }
+        });
+
+        // Auth Dialog Tabs & Card Formatting
+        $("authTabLogin").addEventListener("click", () => setAuthMode("login"));
+        $("authTabRegister").addEventListener("click", () => setAuthMode("register"));
+        $("authCardInput").addEventListener("input", (e) => {
+          const clean = toEnglishDigits(e.target.value).replace(/\\D/g, "").slice(0, 16);
+          e.target.value = formatCard(clean);
+        });
+
+        // Login / Register Submit
+        $("authForm").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const errBox = $("authErrorBox");
+          errBox.style.display = "none";
+
+          const username = $("authUsernameInput").value.trim();
+          const password = $("authPasswordInput").value;
+          if (!username || !password) {
+            errBox.textContent = "نام کاربری و رمز عبور را وارد کنید.";
+            errBox.style.display = "block";
+            return;
+          }
+
+          const btn = $("authSubmitBtn");
+          btn.disabled = true;
+          try {
+            if (authMode === "register") {
+              const displayName = $("authDisplayNameInput").value.trim();
+              if (!displayName) {
+                errBox.textContent = "نام نمایشی الزامی است.";
+                errBox.style.display = "block";
+                return;
+              }
+              const cardNumber = toEnglishDigits($("authCardInput").value).replace(/\\D/g, "");
+              const claimMemberId = $("authClaimMemberSelect").value || "";
+              const res = await apiFetch("/api/auth/register", {
+                method: "POST",
+                body: JSON.stringify({ username, displayName, password, cardNumber, claimMemberId }),
+              });
+              if (res.token) setStoredToken(res.token);
+              applyState(res.state);
+              await closeSheet($("authDialog"));
+              showToast("خوش آمدید " + (res.user?.displayName || "") + "! 🎉");
+            } else {
+              const res = await apiFetch("/api/auth/login", {
+                method: "POST",
+                body: JSON.stringify({ username, password }),
+              });
+              if (res.token) setStoredToken(res.token);
+              applyState(res.state);
+              await closeSheet($("authDialog"));
+              showToast("ورود موفق ✓ خوش آمدید " + (res.user?.displayName || ""));
+            }
+            $("authPasswordInput").value = "";
+          } catch (err) {
+            errBox.textContent = err.message || "خطا در ورود به حساب کاربری.";
+            errBox.style.display = "block";
+          } finally {
+            btn.disabled = false;
           }
         });
       }
