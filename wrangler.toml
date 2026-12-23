@@ -1,0 +1,23 @@
+name = "dong-app"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Attach the DONG_KV namespace binding directly from the Cloudflare Dashboard
+# (Workers & Pages -> dong-app -> Settings -> Bindings -> KV Namespace: DONG_KV)
+
+# Enable Workers Logs and Traces for production observability
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+# Optional secret (do NOT put secrets in wrangler.toml):
+#   npx wrangler secret put GEMINI_API_KEY
+# When set, /api/verify-receipt uses Gemini 2.5 Flash vision to verify bank transfer receipts.
